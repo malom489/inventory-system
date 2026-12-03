@@ -17,6 +17,7 @@ jobs:
           php-version: '8.3'
           extensions: pdo, pdo_mysql, bcmath, mbstring, dom, xmlwriter, json, libxml, tokenizer, xml
           coverage: none
+        env:
           update: true
 
       - name: Verify PHP extensions
