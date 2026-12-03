@@ -10,11 +10,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
           extensions: pdo, pdo_mysql, bcmath, mbstring, dom, xmlwriter, json, libxml, tokenizer, xml
           coverage: none
+          update: true
+
+      - name: Verify PHP extensions
+        run: |
+          php -v
+          php -m
+
       - run: composer install --no-progress --prefer-dist
       - run: composer cs:check
       - run: composer stan
