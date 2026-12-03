@@ -8,6 +8,32 @@ on:
 jobs:
   quality:
     runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: inventory
+          MYSQL_USER: inventory_app
+          MYSQL_PASSWORD: App_ChangeMe_2026!
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_NAME: inventory
+      DB_USER: inventory_app
+      DB_PASS: App_ChangeMe_2026!
+      DB_MIGRATION_USER: inventory_app
+      DB_MIGRATION_PASS: App_ChangeMe_2026!
+
     steps:
       - uses: actions/checkout@v4
 
@@ -17,16 +43,13 @@ jobs:
           php-version: '8.3'
           extensions: pdo, pdo_mysql, bcmath, mbstring, dom, xmlwriter, json, libxml, tokenizer, xml
           coverage: none
-        env:
-          update: true
-
-      - name: Verify PHP extensions
-        run: |
-          php -v
-          php -m
 
       - run: composer install --no-progress --prefer-dist
       - run: composer cs:check
       - run: composer stan
+      
+      - name: Run database migrations
+        run: vendor/bin/phinx migrate -e development
+        
       - run: composer test
       - run: composer audit
