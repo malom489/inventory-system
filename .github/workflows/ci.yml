@@ -23,7 +23,7 @@ jobs:
           --health-cmd="mysqladmin ping"
           --health-interval=10s
           --health-timeout=5s
-          --health-retries=3
+          --health-retries=5
 
     env:
       DB_HOST: 127.0.0.1
@@ -47,9 +47,10 @@ jobs:
       - run: composer install --no-progress --prefer-dist
       - run: composer cs:check
       - run: composer stan
-      
+
+      # --- FIX: Explicitly point to phinx.php ---
       - name: Run database migrations
-        run: vendor/bin/phinx migrate -e development
-        
+        run: vendor/bin/phinx migrate -e development -c phinx.php
+
       - run: composer test
       - run: composer audit
