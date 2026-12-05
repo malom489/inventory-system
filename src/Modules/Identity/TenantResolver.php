@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Modules\Identity;
 
+use App\Core\TenantAccessDeniedException;
 use App\Core\TenantContext;
 use App\Core\TenantNotFoundException;
 use App\Core\TenantSuspendedException;
@@ -12,6 +13,7 @@ final class TenantResolver
 {
     public function __construct(
         private readonly TenantRepository $tenants,
+        private readonly TenantUserRepository $members,
     ) {
     }
 
@@ -25,6 +27,11 @@ final class TenantResolver
 
         if ($row['status'] !== 'active') {
             throw new TenantSuspendedException($slug, (string) $row['status']);
+        }
+
+        // If a user is logged in, they must be a member of this tenant
+        if ($userId > 0 && !$this->members->isActiveMember((int) $row['id'], $userId)) {
+            throw new TenantAccessDeniedException($slug);
         }
 
         return new TenantContext(

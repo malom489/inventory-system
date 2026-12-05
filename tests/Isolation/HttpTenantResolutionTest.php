@@ -67,6 +67,9 @@ final class HttpTenantResolutionTest extends TestCase
     /**
      * @return array{status: int, body: array<string, mixed>}
      */
+    /**
+     * @return array{status: int, body: array<string, mixed>}
+     */
     private function request(string $method, string $path, string $host): array
     {
         $_SERVER['REQUEST_METHOD'] = $method;
@@ -74,7 +77,7 @@ final class HttpTenantResolutionTest extends TestCase
         $_SERVER['HTTP_HOST']      = $host;
 
         ob_start();
-        require __DIR__ . '/../../public/index.php';
+        (new \App\Core\App())->dispatch((new \App\Core\App())->registerRoutes());
         $output = ob_get_clean();
 
         $status = http_response_code();
@@ -83,7 +86,6 @@ final class HttpTenantResolutionTest extends TestCase
         http_response_code(200);
 
         return [
-            // Cast to (int) to satisfy PHPStan
             'status' => (int) ($status === false ? 200 : $status),
             'body'   => is_array($body) ? $body : [],
         ];

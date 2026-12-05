@@ -61,6 +61,24 @@ final class TenantResolutionMiddleware
 
             return;
         }
+        try {
+            $context = $this->resolver->resolve($subdomain, $userId);
+        } catch (TenantNotFoundException) {
+            http_response_code(404);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => ['code' => 'TENANT_NOT_FOUND', 'message' => 'Tenant not found']]);
+            return;
+        } catch (TenantSuspendedException) {
+            http_response_code(403);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => ['code' => 'TENANT_SUSPENDED', 'message' => 'Tenant is not active']]);
+            return;
+        } catch (TenantAccessDeniedException) {
+            http_response_code(403);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => ['code' => 'ACCESS_DENIED', 'message' => 'You do not have access to this tenant']]);
+            return;
+        }
 
         $handler($context);
     }
