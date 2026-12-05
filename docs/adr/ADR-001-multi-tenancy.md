@@ -47,3 +47,27 @@ that cannot be reconciled.
   `PlatformRepository` (§6) with explicit permission checks and full audit
   logging.
 - The isolation test is a permanent CI gate — if it fails, nothing merges.
+# ADR-001: Multi-tenancy strategy
+
+**Status:** Accepted
+**Date:** 2026-12-05
+
+## Context
+The system holds several businesses' data. Two failures are unacceptable (§1): one tenant seeing another's data, and figures that cannot be reconciled.
+
+## Decision
+- **Shared database, shared schema** with `tenant_id` on every tenant-owned table.
+- Tenant resolved from **subdomain** (`acme.yourapp.com`) → `SubdomainParser` → `TenantRepository::findBySlug` → `TenantContext`.
+- **Three layers of isolation:**
+  1. **Repository** — `TenantScopedRepository` throws `LogicException` if `{TENANT}` marker is missing.
+  2. **Middleware** — `TenantResolutionMiddleware` rejects requests without a valid active tenant.
+  3. **Tests** — `TenantIsolationTest`, `TenantResolverTest`, `HttpTenantResolutionTest` run in CI on every push.
+
+## Deferred to Phase 2
+- **Membership check** — user must have an active `tenant_users` row. Currently `userId` is hardcoded as `0`.
+- **Session-based user ID** — auth layer wires `$_SESSION['user_id']` into `TenantResolver`.
+
+## Consequences
+- Every new tenant-owned table has `tenant_id BIGINT UNSIGNED NOT NULL` as the first column of every index.
+- Cross-tenant operations live in `PlatformRepository`, not `TenantScopedRepository`.
+- The isolation tests are permanent CI gates — if they fail, nothing merges.
