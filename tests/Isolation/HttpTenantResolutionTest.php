@@ -83,7 +83,8 @@ final class HttpTenantResolutionTest extends TestCase
         http_response_code(200);
 
         return [
-            'status' => $status === false ? 200 : $status,
+            // Cast to (int) to satisfy PHPStan
+            'status' => (int) ($status === false ? 200 : $status),
             'body'   => is_array($body) ? $body : [],
         ];
     }
