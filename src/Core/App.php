@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Core;
 
+use App\Modules\Catalog\CategoryRepository;
+use App\Modules\Catalog\CategoryService;
 use App\Modules\Identity\AuthService;
 use App\Modules\Identity\TenantRepository;
 use App\Modules\Identity\TenantResolver;
@@ -12,11 +14,21 @@ use App\Modules\Identity\UserRepository;
 
 final class App
 {
+    private readonly PdoFactory $pdoFactory;
+
+    public function __construct()
+    {
+        $this->pdoFactory = new PdoFactory();
+    }
+
     /**
      * @return list<array{0: string, 1: string, 2: callable(?TenantContext): void, 3: bool}>
      */
     public function registerRoutes(): array
     {
+        $pdo = $this->pdoFactory->make();
+        $auth = new AuthService(new UserRepository($pdo));
+
         return [
             ['GET', '/health', function (?TenantContext $context): void {
                 header('Content-Type: application/json');
@@ -32,15 +44,12 @@ final class App
                 ]);
             }, true],
 
-            ['POST', '/api/v1/login', function (?TenantContext $context): void {
+            ['POST', '/api/v1/login', function (?TenantContext $context) use ($auth): void {
                 $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
-                $email = $input['email'] ?? '';
-                $password = $input['password'] ?? '';
-
-                $pdo = PdoFactory::make();
-                $auth = new AuthService(new UserRepository($pdo));
+                $email = (string) ($input['email'] ?? '');
+                $password = (string) ($input['password'] ?? '');
 
                 if ($auth->login($email, $password)) {
                     header('Content-Type: application/json');
@@ -51,6 +60,34 @@ final class App
                     echo json_encode(['error' => ['code' => 'INVALID_CREDENTIALS', 'message' => 'Invalid email or password']]);
                 }
             }, false],
+
+            ['POST', '/api/v1/logout', function (?TenantContext $context) use ($auth): void {
+                $auth->logout();
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Logged out']);
+            }, false],
+
+            // --- Catalog: Categories ---
+            ['GET', '/api/v1/categories', function (?TenantContext $context) use ($pdo): void {
+                assert($context !== null);
+                $service = new CategoryService(new CategoryRepository($pdo, $context));
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $service->list()]);
+            }, true],
+
+            ['POST', '/api/v1/categories', function (?TenantContext $context) use ($pdo): void {
+                assert($context !== null);
+                $raw = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $service = new CategoryService(new CategoryRepository($pdo, $context));
+                $category = $service->create((string) ($input['name'] ?? ''));
+
+                http_response_code(201);
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $category]);
+            }, true],
         ];
     }
 
@@ -64,7 +101,7 @@ final class App
         $host   = $_SERVER['HTTP_HOST'] ?? '';
         $userId = (int) ($_SESSION['user_id'] ?? 0);
 
-        $pdo        = PdoFactory::make();
+        $pdo = $this->pdoFactory->make();
         $resolver   = new TenantResolver(
             new TenantRepository($pdo),
             new TenantUserRepository($pdo)
@@ -76,10 +113,16 @@ final class App
                 continue;
             }
 
-            if ($requiresTenant) {
-                $middleware->run($host, $userId, $handler);
-            } else {
-                $handler(null);
+            try {
+                if ($requiresTenant) {
+                    $middleware->run($host, $userId, $handler);
+                } else {
+                    $handler(null);
+                }
+            } catch (HttpException $e) {
+                http_response_code($e->statusCode);
+                header('Content-Type: application/json');
+                echo json_encode(['error' => ['code' => 'HTTP_ERROR', 'message' => $e->getMessage()]]);
             }
 
             return;

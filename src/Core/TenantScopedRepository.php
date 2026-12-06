@@ -34,10 +34,39 @@ abstract class TenantScopedRepository
     }
 
     /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>|null
+     */
+    protected function one(string $sql, array $params = []): ?array
+    {
+        $rows = $this->select($sql . ' LIMIT 1', $params);
+
+        return $rows[0] ?? null;
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     */
+    protected function exec(string $sql, array $params = []): int
+    {
+        if (!str_contains($sql, '{TENANT}')) {
+            throw new LogicException('Unscoped query: {TENANT} marker required');
+        }
+
+        $sql = str_replace('{TENANT}', 'tenant_id = :tenant', $sql);
+
+        $st = $this->pdo->prepare($sql);
+        $st->execute([':tenant' => $this->ctx->tenantId] + $params);
+
+        return $st->rowCount();
+    }
+
+    /**
      * @param array<string, mixed> $data
      */
     protected function insert(string $table, array $data): int
     {
+        // Mass-assignment guard: context value always wins
         $data['tenant_id'] = $this->ctx->tenantId;
 
         $cols = implode(',', array_keys($data));
