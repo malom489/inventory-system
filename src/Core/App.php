@@ -13,6 +13,9 @@ use App\Modules\Identity\TenantRepository;
 use App\Modules\Identity\TenantResolver;
 use App\Modules\Identity\TenantUserRepository;
 use App\Modules\Identity\UserRepository;
+use App\Modules\Inventory\StockLevelRepository;
+use App\Modules\Inventory\StockMovementRepository;
+use App\Modules\Inventory\StockService;
 
 final class App
 {
@@ -131,6 +134,52 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $product]);
+            }, true],
+                    // --- Inventory ---
+            ['POST', '/api/v1/stock/receive', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $raw = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $service = new StockService(
+                    $pdo,
+                    new StockLevelRepository($pdo, $context),
+                    new StockMovementRepository($pdo, $context)
+                );
+
+                $service->receive(
+                    (int) ($input['warehouse_id'] ?? 0),
+                    (int) ($input['product_id'] ?? 0),
+                    (string) ($input['qty'] ?? '0.0000'),
+                    $context->userId
+                );
+
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Stock received']);
+            }, true],
+
+            ['POST', '/api/v1/stock/issue', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $raw = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $service = new StockService(
+                    $pdo,
+                    new StockLevelRepository($pdo, $context),
+                    new StockMovementRepository($pdo, $context)
+                );
+
+                $service->issue(
+                    (int) ($input['warehouse_id'] ?? 0),
+                    (int) ($input['product_id'] ?? 0),
+                    (string) ($input['qty'] ?? '0.0000'),
+                    $context->userId
+                );
+
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Stock issued']);
             }, true],
         ];
     }
