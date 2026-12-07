@@ -6,6 +6,8 @@ namespace App\Core;
 
 use App\Modules\Catalog\CategoryRepository;
 use App\Modules\Catalog\CategoryService;
+use App\Modules\Catalog\ProductRepository;
+use App\Modules\Catalog\ProductService;
 use App\Modules\Identity\AuthService;
 use App\Modules\Identity\TenantRepository;
 use App\Modules\Identity\TenantResolver;
@@ -22,20 +24,20 @@ final class App
     }
 
     /**
-     * @return list<array{0: string, 1: string, 2: callable(?TenantContext): void, 3: bool}>
+     * @return list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool}>
      */
     public function registerRoutes(): array
     {
-        $pdo = $this->pdoFactory->make();
+        $pdo  = $this->pdoFactory->make();
         $auth = new AuthService(new UserRepository($pdo));
 
         return [
-            ['GET', '/health', function (?TenantContext $context): void {
+            ['GET', '/health', function (?TenantContext $context, array $params): void {
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'time' => gmdate('c')]);
             }, false],
 
-            ['GET', '/api/v1/whoami', function (?TenantContext $context): void {
+            ['GET', '/api/v1/whoami', function (?TenantContext $context, array $params): void {
                 header('Content-Type: application/json');
                 echo json_encode([
                     'status'    => 'ok',
@@ -44,7 +46,7 @@ final class App
                 ]);
             }, true],
 
-            ['POST', '/api/v1/login', function (?TenantContext $context) use ($auth): void {
+            ['POST', '/api/v1/login', function (?TenantContext $context, array $params) use ($auth): void {
                 $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
@@ -61,21 +63,21 @@ final class App
                 }
             }, false],
 
-            ['POST', '/api/v1/logout', function (?TenantContext $context) use ($auth): void {
+            ['POST', '/api/v1/logout', function (?TenantContext $context, array $params) use ($auth): void {
                 $auth->logout();
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Logged out']);
             }, false],
 
             // --- Catalog: Categories ---
-            ['GET', '/api/v1/categories', function (?TenantContext $context) use ($pdo): void {
+            ['GET', '/api/v1/categories', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
                 $service = new CategoryService(new CategoryRepository($pdo, $context));
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $service->list()]);
             }, true],
 
-            ['POST', '/api/v1/categories', function (?TenantContext $context) use ($pdo): void {
+            ['POST', '/api/v1/categories', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
                 $raw = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
@@ -88,11 +90,53 @@ final class App
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $category]);
             }, true],
+
+            // --- Catalog: Products ---
+            ['GET', '/api/v1/products', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $service = new ProductService(new ProductRepository($pdo, $context));
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $service->list()]);
+            }, true],
+
+            ['POST', '/api/v1/products', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $raw = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $service = new ProductService(new ProductRepository($pdo, $context));
+                $product = $service->create(
+                    (string) ($input['sku'] ?? ''),
+                    (string) ($input['name'] ?? ''),
+                    (string) ($input['unit'] ?? 'pcs'),
+                    (string) ($input['sale_price'] ?? '0.00')
+                );
+
+                http_response_code(201);
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $product]);
+            }, true],
+
+            ['PUT', '/api/v1/products/{publicId}', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $raw = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+                $version = (int) ($input['version'] ?? 0);
+                $publicId = (string) ($params['publicId'] ?? '');
+
+                $service = new ProductService(new ProductRepository($pdo, $context));
+                $product = $service->update($publicId, $version, $input);
+
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $product]);
+            }, true],
         ];
     }
 
     /**
-     * @param list<array{0: string, 1: string, 2: callable(?TenantContext): void, 3: bool}> $routes
+     * @param list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool}> $routes
      */
     public function dispatch(array $routes): void
     {
@@ -101,7 +145,7 @@ final class App
         $host   = $_SERVER['HTTP_HOST'] ?? '';
         $userId = (int) ($_SESSION['user_id'] ?? 0);
 
-        $pdo = $this->pdoFactory->make();
+        $pdo        = $this->pdoFactory->make();
         $resolver   = new TenantResolver(
             new TenantRepository($pdo),
             new TenantUserRepository($pdo)
@@ -109,15 +153,31 @@ final class App
         $middleware = new TenantResolutionMiddleware($resolver);
 
         foreach ($routes as [$routeMethod, $routePath, $handler, $requiresTenant]) {
-            if ($routeMethod !== $method || $routePath !== $path) {
+            if ($routeMethod !== $method) {
                 continue;
+            }
+
+            $pattern = '#^' . preg_replace('/\{([a-zA-Z0-9_]+)\}/', '(?P<$1>[^/]+)', $routePath) . '$#';
+
+            if (!preg_match($pattern, $path, $matches)) {
+                continue;
+            }
+
+            /** @var array<string, string> $params */
+            $params = [];
+            foreach ($matches as $key => $value) {
+                if (is_string($key)) {
+                    $params[$key] = $value;
+                }
             }
 
             try {
                 if ($requiresTenant) {
-                    $middleware->run($host, $userId, $handler);
+                    $middleware->run($host, $userId, function (TenantContext $context) use ($handler, $params): void {
+                        $handler($context, $params);
+                    });
                 } else {
-                    $handler(null);
+                    $handler(null, $params);
                 }
             } catch (HttpException $e) {
                 http_response_code($e->statusCode);
