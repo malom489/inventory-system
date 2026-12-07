@@ -16,6 +16,9 @@ use App\Modules\Identity\UserRepository;
 use App\Modules\Inventory\StockLevelRepository;
 use App\Modules\Inventory\StockMovementRepository;
 use App\Modules\Inventory\StockService;
+use App\Modules\Sales\DocumentNumberGenerator;
+use App\Modules\Sales\SalesOrderRepository;
+use App\Modules\Sales\SalesOrderService;
 
 final class App
 {
@@ -50,10 +53,10 @@ final class App
             }, true],
 
             ['POST', '/api/v1/login', function (?TenantContext $context, array $params) use ($auth): void {
-                $raw   = file_get_contents('php://input');
-                $input = json_decode((string) $raw, true);
-                $input = is_array($input) ? $input : [];
-                $email = (string) ($input['email'] ?? '');
+                $raw      = file_get_contents('php://input');
+                $input    = json_decode((string) $raw, true);
+                $input    = is_array($input) ? $input : [];
+                $email    = (string) ($input['email'] ?? '');
                 $password = (string) ($input['password'] ?? '');
 
                 if ($auth->login($email, $password)) {
@@ -82,11 +85,11 @@ final class App
 
             ['POST', '/api/v1/categories', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
-                $raw = file_get_contents('php://input');
+                $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
 
-                $service = new CategoryService(new CategoryRepository($pdo, $context));
+                $service  = new CategoryService(new CategoryRepository($pdo, $context));
                 $category = $service->create((string) ($input['name'] ?? ''));
 
                 http_response_code(201);
@@ -104,7 +107,7 @@ final class App
 
             ['POST', '/api/v1/products', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
-                $raw = file_get_contents('php://input');
+                $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
 
@@ -123,10 +126,10 @@ final class App
 
             ['PUT', '/api/v1/products/{publicId}', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
-                $raw = file_get_contents('php://input');
-                $input = json_decode((string) $raw, true);
-                $input = is_array($input) ? $input : [];
-                $version = (int) ($input['version'] ?? 0);
+                $raw      = file_get_contents('php://input');
+                $input    = json_decode((string) $raw, true);
+                $input    = is_array($input) ? $input : [];
+                $version  = (int) ($input['version'] ?? 0);
                 $publicId = (string) ($params['publicId'] ?? '');
 
                 $service = new ProductService(new ProductRepository($pdo, $context));
@@ -135,10 +138,11 @@ final class App
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $product]);
             }, true],
-                    // --- Inventory ---
+
+            // --- Inventory ---
             ['POST', '/api/v1/stock/receive', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
-                $raw = file_get_contents('php://input');
+                $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
 
@@ -161,7 +165,7 @@ final class App
 
             ['POST', '/api/v1/stock/issue', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
-                $raw = file_get_contents('php://input');
+                $raw   = file_get_contents('php://input');
                 $input = json_decode((string) $raw, true);
                 $input = is_array($input) ? $input : [];
 
@@ -180,6 +184,88 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Stock issued']);
+            }, true],
+
+            // --- Sales Orders ---
+            ['POST', '/api/v1/sales-orders', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $raw   = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $stock = new StockService(
+                    $pdo,
+                    new StockLevelRepository($pdo, $context),
+                    new StockMovementRepository($pdo, $context)
+                );
+
+                $service = new SalesOrderService(
+                    $pdo,
+                    new SalesOrderRepository($pdo, $context),
+                    new DocumentNumberGenerator($pdo),
+                    $stock
+                );
+
+                /** @var array<int, array{product_id: int, sku: string, name: string, qty: string, unit_price: string, tax_rate: string}> $lines */
+                $lines = $input['lines'] ?? [];
+
+                $order = $service->createDraft(
+                    $context->tenantId,
+                    (int) ($input['customer_id'] ?? 0),
+                    (int) ($input['warehouse_id'] ?? 0),
+                    $context->userId,
+                    $lines
+                );
+
+                http_response_code(201);
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $order]);
+            }, true],
+
+            ['POST', '/api/v1/sales-orders/{publicId}/confirm', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $publicId = (string) ($params['publicId'] ?? '');
+
+                $stock = new StockService(
+                    $pdo,
+                    new StockLevelRepository($pdo, $context),
+                    new StockMovementRepository($pdo, $context)
+                );
+
+                $service = new SalesOrderService(
+                    $pdo,
+                    new SalesOrderRepository($pdo, $context),
+                    new DocumentNumberGenerator($pdo),
+                    $stock
+                );
+
+                $service->confirm($publicId);
+
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Order confirmed']);
+            }, true],
+
+            ['POST', '/api/v1/sales-orders/{publicId}/fulfil', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $publicId = (string) ($params['publicId'] ?? '');
+
+                $stock = new StockService(
+                    $pdo,
+                    new StockLevelRepository($pdo, $context),
+                    new StockMovementRepository($pdo, $context)
+                );
+
+                $service = new SalesOrderService(
+                    $pdo,
+                    new SalesOrderRepository($pdo, $context),
+                    new DocumentNumberGenerator($pdo),
+                    $stock
+                );
+
+                $service->fulfill($publicId, $context->userId);
+
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Order fulfilled']);
             }, true],
         ];
     }

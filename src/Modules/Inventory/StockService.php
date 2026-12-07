@@ -6,6 +6,7 @@ namespace App\Modules\Inventory;
 
 use App\Core\InsufficientStockException;
 use PDO;
+use RuntimeException;
 use Throwable;
 
 final class StockService
@@ -26,7 +27,11 @@ final class StockService
         string $qty,
         int $userId
     ): void {
-        $this->pdo->beginTransaction();
+        $ownsTransaction = !$this->pdo->inTransaction();
+        if ($ownsTransaction) {
+            $this->pdo->beginTransaction();
+        }
+
         try {
             // 1. Ensure a stock level row exists
             $current = $this->levels->findByWarehouseAndProduct($warehouseId, $productId);
@@ -37,7 +42,7 @@ final class StockService
             // 2. Update the balance
             $ok = $this->levels->adjustWithLocking($warehouseId, $productId, $qty, true);
             if (!$ok) {
-                throw new \RuntimeException('Failed to update stock level');
+                throw new RuntimeException('Failed to update stock level');
             }
 
             // 3. Record the ledger entry
@@ -47,13 +52,17 @@ final class StockService
                 'purchase_receipt',
                 $qty,
                 'manual_receipt',
-                0, // In a real flow, this links to a Purchase Order ID
+                0,
                 $userId
             );
 
-            $this->pdo->commit();
+            if ($ownsTransaction) {
+                $this->pdo->commit();
+            }
         } catch (Throwable $e) {
-            $this->pdo->rollBack();
+            if ($ownsTransaction) {
+                $this->pdo->rollBack();
+            }
             throw $e;
         }
     }
@@ -64,10 +73,14 @@ final class StockService
     public function issue(
         int $warehouseId,
         int $productId,
-        string $qty, // This must be positive, e.g. "5.0000"
+        string $qty,
         int $userId
     ): void {
-        $this->pdo->beginTransaction();
+        $ownsTransaction = !$this->pdo->inTransaction();
+        if ($ownsTransaction) {
+            $this->pdo->beginTransaction();
+        }
+
         try {
             // 1. Convert to a negative change for the DB
             $negativeQty = '-' . ltrim($qty, '-');
@@ -90,9 +103,13 @@ final class StockService
                 $userId
             );
 
-            $this->pdo->commit();
+            if ($ownsTransaction) {
+                $this->pdo->commit();
+            }
         } catch (Throwable $e) {
-            $this->pdo->rollBack();
+            if ($ownsTransaction) {
+                $this->pdo->rollBack();
+            }
             throw $e;
         }
     }
