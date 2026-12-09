@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Inventory System</title>
+    <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+
+    <!-- LOGIN VIEW -->
+    <div id="login-view" class="login-layout">
+        <div class="login-panel">
+            <div class="brand-logo">Inventory</div>
+            <h1>Sign in to your account</h1>
+            <form id="login-form">
+                <label>Email Address
+                    <input type="email" name="email" placeholder="you@company.com" required autocomplete="email">
+                </label>
+                <label>Password
+                    <input type="password" name="password" placeholder="Password" required autocomplete="current-password">
+                </label>
+                <p id="login-error" class="error" role="alert"></p>
+                <button type="submit" class="primary block">Sign In</button>
+            </form>
+            <p class="secure-text">Secure Multi-Tenant Gateway<br><small>Protected by industry-grade encryption</small></p>
+        </div>
+        <div class="login-bg" aria-hidden="true"></div>
+    </div>
+
+    <!-- APP VIEW -->
+    <div id="app-view" class="app-layout" hidden>
+        <header class="topbar">
+            <div class="topbar-brand">
+                <span class="brand-icon">⊞</span>
+                <span>Multi-Tenant Inventory System</span>
+            </div>
+            <div class="topbar-right">
+                <div class="tenant-info">
+                    <span class="label">Tenant:</span>
+                    <span id="tenant-name" class="tenant-name">—</span>
+                </div>
+                <div class="user-info">
+                    <span class="user-icon">👤</span>
+                    <span id="user-name">—</span>
+                </div>
+            </div>
+        </header>
+
+        <div class="app-body">
+            <nav class="sidebar">
+                <ul>
+                    <li><a href="#/dashboard" data-route="/dashboard">Dashboard</a></li>
+                    <li><a href="#/products" data-route="/products">Products</a></li>
+                    <li><a href="#/categories" data-route="/categories">Categories</a></li>
+                    <li><a href="#/stock" data-route="/stock">Stock</a></li>
+                    <li><a href="#/sales" data-route="/sales">Sales Orders</a></li>
+                </ul>
+                <div class="sidebar-bottom">
+                    <button id="logout-btn" class="link">Log out</button>
+                </div>
+            </nav>
+
+            <main id="view" class="main-content">
+                <p class="loading">Loading…</p>
+            </main>
+        </div>
+    </div>
+
+    <div id="toast"></div>
+
+    <script src="/js/api.js"></script>
+    <script src="/js/router.js"></script>
+    <script src="/js/components.js"></script>
+    <script src="/js/auth.js"></script>
+    <script src="/js/pages/dashboard.js"></script>
+    <script src="/js/pages/products.js"></script>
+    <script src="/js/pages/categories.js"></script>
+    <script src="/js/pages/stock.js"></script>
+    <script src="/js/pages/sales.js"></script>
+    <script src="/js/app.js"></script>
+</body>
+</html>
