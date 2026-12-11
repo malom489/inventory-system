@@ -8,10 +8,10 @@ final class AuthService
 {
     public function __construct(
         private readonly UserRepository $users,
-    ) {
-    }
+        private readonly TenantUserRepository $members,
+    ) {}
 
-    public function login(string $email, string $password): bool
+    public function login(string $email, string $password, int $tenantId): bool
     {
         $user = $this->users->findByEmail($email);
 
@@ -25,14 +25,23 @@ final class AuthService
             return false;
         }
 
-        // 3. Prevent session fixation
+        // 3. Look up membership + role for this specific tenant
+        $membership = $this->members->findMembership($tenantId, (int) $user['id']);
+
+        if ($membership === null || $membership['status'] !== 'active') {
+            return false;
+        }
+
+        // 4. Prevent session fixation
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_regenerate_id(true);
         }
 
-        // 4. Store identity in session
+        // 5. Store identity and role in session
         $_SESSION['user_id'] = (int) $user['id'];
         $_SESSION['user_name'] = (string) $user['name'];
+        $_SESSION['role'] = $membership['role_name'];
+        $_SESSION['tenant_id'] = $tenantId;
 
         return true;
     }

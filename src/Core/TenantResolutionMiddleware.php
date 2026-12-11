@@ -18,49 +18,15 @@ final class TenantResolutionMiddleware
      */
     public function run(string $host, int $userId, callable $handler): void
     {
-        $subdomain = SubdomainParser::parse($host);
+        $subdomain = SubdomainParser::extract($host);
 
         if ($subdomain === null) {
             http_response_code(404);
             header('Content-Type: application/json');
-
-            echo json_encode([
-                'error' => [
-                    'code' => 'NO_TENANT',
-                    'message' => 'No tenant in host',
-                ],
-            ]);
-
+            echo json_encode(['error' => ['code' => 'NO_TENANT', 'message' => 'No tenant in host']]);
             return;
         }
 
-        try {
-            $context = $this->resolver->resolve($subdomain, $userId);
-        } catch (TenantNotFoundException) {
-            http_response_code(404);
-            header('Content-Type: application/json');
-
-            echo json_encode([
-                'error' => [
-                    'code' => 'TENANT_NOT_FOUND',
-                    'message' => 'Tenant not found',
-                ],
-            ]);
-
-            return;
-        } catch (TenantSuspendedException) {
-            http_response_code(403);
-            header('Content-Type: application/json');
-
-            echo json_encode([
-                'error' => [
-                    'code' => 'TENANT_SUSPENDED',
-                    'message' => 'Tenant is not active',
-                ],
-            ]);
-
-            return;
-        }
         try {
             $context = $this->resolver->resolve($subdomain, $userId);
         } catch (TenantNotFoundException) {

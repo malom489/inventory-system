@@ -22,8 +22,28 @@ final class StockLevelRepository extends TenantScopedRepository
     }
 
     /**
-     * Atomically adjust the stock. Returns true if successful, false if insufficient stock.
+     * Fetch all stock levels for the tenant, joined with product info.
+     *
+     * @return array<int, array<string, mixed>>
      */
+    public function getAllLevels(): array
+    {
+        return $this->select(
+            'SELECT 
+                sl.product_id, 
+                sl.warehouse_id, 
+                sl.qty_on_hand, 
+                sl.qty_reserved, 
+                sl.avg_cost,
+                p.sku, 
+                p.name, 
+                p.sale_price
+             FROM stock_levels sl
+             JOIN products p ON p.id = sl.product_id AND p.tenant_id = sl.tenant_id
+             WHERE sl.{TENANT}'
+        );
+    }
+
     /**
      * Atomically adjust the stock. Returns true if successful, false if insufficient stock.
      */

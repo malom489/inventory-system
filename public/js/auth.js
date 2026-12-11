@@ -33,8 +33,7 @@ async function refreshAuthState() {
             loggedIn: true,
             tenantId: data.tenant_id,
             userId: data.user_id,
-            tenantName: null,  // We don't have a name yet — use subdomain
-            userName: null,
+            role: data.role || 'viewer' // NEW: store the role
         };
         return true;
     } catch (err) {
@@ -57,7 +56,33 @@ function showApp() {
         window.location.hostname.split('.')[0] || 'tenant';
     document.getElementById('user-name').textContent = 'user ' + (window.authState.userId ?? '');
 }
+async function registerHandler(e) {
+    e.preventDefault();
+    const form = e.target;
+    const errorSlot = document.getElementById('register-error');
+    errorSlot.textContent = '';
 
+    const name = form.name.value;
+    const email = form.email.value;
+    const password = form.password.value;
+
+    try {
+        await window.api.post('/register', { name, email, password });
+        await refreshAuthState();
+        showApp();
+        window.router.navigate('/dashboard');
+    } catch (err) {
+        errorSlot.textContent = err.message;
+    }
+}
+
+function toggleAuthForms(showRegister) {
+    document.getElementById('login-form-container').hidden = showRegister;
+    document.getElementById('register-form-container').hidden = !showRegister;
+    document.getElementById('login-error').textContent = '';
+    document.getElementById('register-error').textContent = '';
+}
 window.addEventListener('auth:unauthorized', showLogin);
+window.auth = { loginHandler, registerHandler, toggleAuthForms, logout, refreshAuthState, showLogin, showApp };
 
-window.auth = { loginHandler, logout, refreshAuthState, showLogin, showApp };
+

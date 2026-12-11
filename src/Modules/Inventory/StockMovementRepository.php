@@ -28,4 +28,19 @@ final class StockMovementRepository extends TenantScopedRepository
             'created_by'   => $userId,
         ]);
     }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function getMovementsForProduct(int $productId, int $limit = 50): array
+    {
+        return $this->select(
+            'SELECT type, qty_change, unit_cost, ref_type, ref_id, created_at
+             FROM stock_movements
+             WHERE {TENANT} AND product_id = :pid
+             ORDER BY created_at DESC
+             LIMIT :limit',
+            [':pid' => $productId, ':limit' => $limit]
+        );
+    }
 }

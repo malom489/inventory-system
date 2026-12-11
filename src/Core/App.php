@@ -30,18 +30,23 @@ final class App
     }
 
     /**
-     * @return list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool}>
+     * @return list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool, 4: ?string}>
      */
     public function registerRoutes(): array
     {
         $pdo  = $this->pdoFactory->make();
-        $auth = new AuthService(new UserRepository($pdo));
+        
+        // Note: AuthService now requires TenantUserRepository for role lookup
+        $auth = new AuthService(
+            new UserRepository($pdo),
+            new TenantUserRepository($pdo)
+        );
 
         return [
             ['GET', '/health', function (?TenantContext $context, array $params): void {
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'time' => gmdate('c')]);
-            }, false],
+            }, false, null],
 
             ['GET', '/api/v1/whoami', function (?TenantContext $context, array $params): void {
                 header('Content-Type: application/json');
@@ -49,31 +54,124 @@ final class App
                     'status'    => 'ok',
                     'tenant_id' => $context?->tenantId,
                     'user_id'   => $context?->userId,
+                    'role'      => $context?->role, // Added role to response
                 ]);
-            }, true],
+            }, true, 'viewer'],
 
-            ['POST', '/api/v1/login', function (?TenantContext $context, array $params) use ($auth): void {
-                $raw      = file_get_contents('php://input');
-                $input    = json_decode((string) $raw, true);
-                $input    = is_array($input) ? $input : [];
-                $email    = (string) ($input['email'] ?? '');
+            ['POST', '/api/v1/register', function (?TenantContext $context, array $params) use ($pdo): void {
+                $raw   = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+
+                $email    = trim((string) ($input['email'] ?? ''));
+                $password = (string) ($input['password'] ?? '');
+                $name     = trim((string) ($input['name'] ?? 'User'));
+
+                if (empty($email) || empty($password)) {
+                    throw new HttpException(422, 'Email and password are required');
+                }
+
+                // Resolve tenant
+                $host = $_SERVER['HTTP_HOST'] ?? '';
+                if (isset($_GET['tenant']) && is_string($_GET['tenant']) && $_GET['tenant'] !== '') {
+                    $host = $_GET['tenant'] . '.localhost';
+                }
+
+                $subdomain = \App\Core\SubdomainParser::extract($host);
+                if ($subdomain === null) {
+                    throw new HttpException(400, 'Cannot register without a tenant subdomain');
+                }
+
+                $tenantStmt = $pdo->prepare('SELECT id FROM tenants WHERE slug = ? AND status = "active"');
+                $tenantStmt->execute([$subdomain]);
+                $tenant = $tenantStmt->fetch();
+
+                if (!$tenant) {
+                    throw new HttpException(404, 'Tenant not found or inactive');
+                }
+                $tid = (int) $tenant['id'];
+
+                // Check if user exists
+                $check = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+                $check->execute([$email]);
+                if ($check->fetch()) {
+                    throw new HttpException(409, 'Email already exists');
+                }
+
+                // Create user
+                $hash = password_hash($password, PASSWORD_BCRYPT);
+                $st = $pdo->prepare('INSERT INTO users (email, password_hash, name) VALUES (?, ?, ?)');
+                $st->execute([$email, $hash, $name]);
+                $userId = (int) $pdo->lastInsertId();
+
+                // Add membership as 'admin' for the first user of a tenant, otherwise 'viewer'
+                $roleCheck = $pdo->prepare('SELECT COUNT(*) FROM tenant_users WHERE tenant_id = ?');
+                $roleCheck->execute([$tid]);
+                $isFirstUser = (int) $roleCheck->fetchColumn() === 0;
+
+                $roleName = $isFirstUser ? 'admin' : 'viewer';
+                
+                $roleStmt = $pdo->prepare('SELECT id FROM roles WHERE tenant_id = ? AND name = ?');
+                $roleStmt->execute([$tid, $roleName]);
+                $roleId = $roleStmt->fetchColumn();
+
+                if (!$roleId) {
+                    throw new HttpException(500, 'Roles not configured for this tenant.');
+                }
+
+                $memStmt = $pdo->prepare('INSERT INTO tenant_users (tenant_id, user_id, role_id, status) VALUES (?, ?, ?, "active")');
+                $memStmt->execute([$tid, $userId, $roleId]);
+
+                // Log them in immediately
+                session_regenerate_id(true);
+                $_SESSION['user_id'] = $userId;
+                $_SESSION['user_name'] = $name;
+                $_SESSION['role'] = $roleName;
+                $_SESSION['tenant_id'] = $tid;
+
+                http_response_code(201);
+                header('Content-Type: application/json');
+                echo json_encode(['status' => 'ok', 'message' => 'Account created and logged in']);
+            }, false, null],
+
+            ['POST', '/api/v1/login', function (?TenantContext $context, array $params) use ($auth, $pdo): void {
+                $raw   = file_get_contents('php://input');
+                $input = json_decode((string) $raw, true);
+                $input = is_array($input) ? $input : [];
+                $email = (string) ($input['email'] ?? '');
                 $password = (string) ($input['password'] ?? '');
 
-                if ($auth->login($email, $password)) {
+                $host = $_SERVER['HTTP_HOST'] ?? '';
+                if (isset($_GET['tenant']) && is_string($_GET['tenant']) && $_GET['tenant'] !== '') {
+                    $host = $_GET['tenant'] . '.localhost';
+                }
+                $subdomain = \App\Core\SubdomainParser::extract($host);
+                
+                if ($subdomain === null) {
+                    throw new HttpException(400, 'No tenant in host');
+                }
+
+                $tenantStmt = $pdo->prepare('SELECT id FROM tenants WHERE slug = ? AND status = "active"');
+                $tenantStmt->execute([$subdomain]);
+                $tenant = $tenantStmt->fetch();
+
+                if (!$tenant) {
+                    throw new HttpException(404, 'Tenant not found');
+                }
+
+                if ($auth->login($email, $password, (int) $tenant['id'])) {
                     header('Content-Type: application/json');
                     echo json_encode(['status' => 'ok', 'message' => 'Logged in']);
                 } else {
-                    http_response_code(401);
-                    header('Content-Type: application/json');
-                    echo json_encode(['error' => ['code' => 'INVALID_CREDENTIALS', 'message' => 'Invalid email or password']]);
+                    throw new HttpException(401, 'Invalid email, password, or not a member of this tenant');
                 }
-            }, false],
+            }, false, null],
 
             ['POST', '/api/v1/logout', function (?TenantContext $context, array $params) use ($auth): void {
                 $auth->logout();
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Logged out']);
-            }, false],
+            }, false, null],
 
             // --- Catalog: Categories ---
             ['GET', '/api/v1/categories', function (?TenantContext $context, array $params) use ($pdo): void {
@@ -81,7 +179,7 @@ final class App
                 $service = new CategoryService(new CategoryRepository($pdo, $context));
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $service->list()]);
-            }, true],
+            }, true, 'viewer'],
 
             ['POST', '/api/v1/categories', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -95,7 +193,7 @@ final class App
                 http_response_code(201);
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $category]);
-            }, true],
+            }, true, 'admin'],
 
             // --- Catalog: Products ---
             ['GET', '/api/v1/products', function (?TenantContext $context, array $params) use ($pdo): void {
@@ -103,7 +201,7 @@ final class App
                 $service = new ProductService(new ProductRepository($pdo, $context));
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $service->list()]);
-            }, true],
+            }, true, 'viewer'],
 
             ['POST', '/api/v1/products', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -122,7 +220,7 @@ final class App
                 http_response_code(201);
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $product]);
-            }, true],
+            }, true, 'admin'],
 
             ['PUT', '/api/v1/products/{publicId}', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -137,9 +235,29 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $product]);
-            }, true],
+            }, true, 'admin'],
 
             // --- Inventory ---
+            ['GET', '/api/v1/stock', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $repo = new StockLevelRepository($pdo, $context);
+                $levels = $repo->getAllLevels();
+
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $levels]);
+            }, true, 'manager'],
+
+            ['GET', '/api/v1/stock/{productId}/movements', function (?TenantContext $context, array $params) use ($pdo): void {
+                assert($context !== null);
+                $productId = (int) ($params['productId'] ?? 0);
+
+                $repo = new StockMovementRepository($pdo, $context);
+                $movements = $repo->getMovementsForProduct($productId);
+
+                header('Content-Type: application/json');
+                echo json_encode(['data' => $movements]);
+            }, true, 'manager'],
+
             ['POST', '/api/v1/stock/receive', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
                 $raw   = file_get_contents('php://input');
@@ -161,7 +279,7 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Stock received']);
-            }, true],
+            }, true, 'admin'],
 
             ['POST', '/api/v1/stock/issue', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -184,7 +302,7 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Stock issued']);
-            }, true],
+            }, true, 'admin'],
 
             // --- Sales Orders ---
             ['POST', '/api/v1/sales-orders', function (?TenantContext $context, array $params) use ($pdo): void {
@@ -220,7 +338,7 @@ final class App
                 http_response_code(201);
                 header('Content-Type: application/json');
                 echo json_encode(['data' => $order]);
-            }, true],
+            }, true, 'manager'],
 
             ['POST', '/api/v1/sales-orders/{publicId}/confirm', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -243,7 +361,7 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Order confirmed']);
-            }, true],
+            }, true, 'manager'],
 
             ['POST', '/api/v1/sales-orders/{publicId}/fulfil', function (?TenantContext $context, array $params) use ($pdo): void {
                 assert($context !== null);
@@ -266,18 +384,23 @@ final class App
 
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Order fulfilled']);
-            }, true],
+            }, true, 'manager'],
         ];
     }
 
     /**
-     * @param list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool}> $routes
+     * @param list<array{0: string, 1: string, 2: callable(?TenantContext, array<string, string>): void, 3: bool, 4: ?string}> $routes
      */
     public function dispatch(array $routes): void
     {
         $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
         $path   = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+
         $host   = $_SERVER['HTTP_HOST'] ?? '';
+        if (isset($_GET['tenant']) && is_string($_GET['tenant']) && $_GET['tenant'] !== '') {
+            $host = $_GET['tenant'] . '.localhost';
+        }
+
         $userId = (int) ($_SESSION['user_id'] ?? 0);
 
         $pdo        = $this->pdoFactory->make();
@@ -287,7 +410,7 @@ final class App
         );
         $middleware = new TenantResolutionMiddleware($resolver);
 
-        foreach ($routes as [$routeMethod, $routePath, $handler, $requiresTenant]) {
+        foreach ($routes as [$routeMethod, $routePath, $handler, $requiresTenant, $requiredRole]) {
             if ($routeMethod !== $method) {
                 continue;
             }
@@ -308,7 +431,18 @@ final class App
 
             try {
                 if ($requiresTenant) {
-                    $middleware->run($host, $userId, function (TenantContext $context) use ($handler, $params): void {
+                    $middleware->run($host, $userId, function (TenantContext $context) use ($handler, $params, $requiredRole): void {
+                        // --- ROLE ENFORCEMENT ---
+                        if ($requiredRole !== null) {
+                            $hierarchy = ['viewer' => 1, 'manager' => 2, 'admin' => 3];
+                            $userLevel = $hierarchy[$context->role] ?? 0;
+                            $requiredLevel = $hierarchy[$requiredRole] ?? 999;
+
+                            if ($userLevel < $requiredLevel) {
+                                throw new HttpException(403, "Access denied. Requires role '{$requiredRole}' or higher.");
+                            }
+                        }
+                        
                         $handler($context, $params);
                     });
                 } else {
@@ -318,6 +452,11 @@ final class App
                 http_response_code($e->statusCode);
                 header('Content-Type: application/json');
                 echo json_encode(['error' => ['code' => 'HTTP_ERROR', 'message' => $e->getMessage()]]);
+            } catch (\Throwable $e) {
+                error_log($e->getMessage() . "\n" . $e->getTraceAsString());
+                http_response_code(500);
+                header('Content-Type: application/json');
+                echo json_encode(['error' => ['code' => 'INTERNAL_SERVER_ERROR', 'message' => 'An unexpected error occurred.']]);
             }
 
             return;

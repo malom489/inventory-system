@@ -9,6 +9,6 @@ final class TenantContext
     public function __construct(
         public readonly int $tenantId,
         public readonly int $userId,
-    ) {
-    }
+        public readonly string $role = 'viewer',
+    ) {}
 }

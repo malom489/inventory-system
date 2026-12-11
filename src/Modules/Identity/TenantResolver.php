@@ -4,18 +4,17 @@ declare(strict_types=1);
 
 namespace App\Modules\Identity;
 
-use App\Core\TenantAccessDeniedException;
 use App\Core\TenantContext;
 use App\Core\TenantNotFoundException;
 use App\Core\TenantSuspendedException;
+use App\Core\TenantAccessDeniedException;
 
 final class TenantResolver
 {
     public function __construct(
         private readonly TenantRepository $tenants,
         private readonly TenantUserRepository $members,
-    ) {
-    }
+    ) {}
 
     public function resolve(string $slug, int $userId): TenantContext
     {
@@ -29,14 +28,22 @@ final class TenantResolver
             throw new TenantSuspendedException($slug, (string) $row['status']);
         }
 
-        // If a user is logged in, they must be a member of this tenant
-        if ($userId > 0 && !$this->members->isActiveMember((int) $row['id'], $userId)) {
-            throw new TenantAccessDeniedException($slug);
+        $role = 'viewer';
+
+        if ($userId > 0) {
+            $membership = $this->members->findMembership((int) $row['id'], $userId);
+
+            if ($membership === null || $membership['status'] !== 'active') {
+                throw new TenantAccessDeniedException($slug);
+            }
+
+            $role = $membership['role_name'];
         }
 
         return new TenantContext(
             tenantId: (int) $row['id'],
             userId: $userId,
+            role: $role,
         );
     }
 }

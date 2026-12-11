@@ -8,7 +8,7 @@ final class SubdomainParser
 {
     private const RESERVED = ['www', 'api', 'admin'];
 
-    public static function parse(string $host): ?string
+    public static function extract(string $host): ?string
     {
         // Strip port
         $host = strtolower(explode(':', $host, 2)[0]);
