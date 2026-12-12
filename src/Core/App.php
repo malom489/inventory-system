@@ -3,7 +3,8 @@
 declare(strict_types=1);
 
 namespace App\Core;
-
+use App\Modules\Dashboard\DashboardRepository;
+use App\Modules\Dashboard\DashboardService;
 use App\Modules\Catalog\CategoryRepository;
 use App\Modules\Catalog\CategoryService;
 use App\Modules\Catalog\ProductRepository;
@@ -303,6 +304,18 @@ final class App
                 header('Content-Type: application/json');
                 echo json_encode(['status' => 'ok', 'message' => 'Stock issued']);
             }, true, 'admin'],
+            // --- Dashboard ---
+          ['GET', '/api/v1/dashboard/overview', function (?TenantContext $context, array $params) use ($pdo): void {
+              assert($context !== null);
+
+             $repository = new DashboardRepository($pdo, $context);
+             $service = new DashboardService($repository);
+
+            header('Content-Type: application/json');
+            echo json_encode([
+                'data' => $service->getOverview(),
+                ]);
+            }, true, 'viewer'],
 
             // --- Sales Orders ---
             ['POST', '/api/v1/sales-orders', function (?TenantContext $context, array $params) use ($pdo): void {

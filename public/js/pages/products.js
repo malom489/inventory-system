@@ -5,33 +5,54 @@ let availableCategories = [];
 let productSearchQuery = '';
 let productUnitFilter = 'ALL';
 
+const fmtProductMoney = new Intl.NumberFormat('en-KE', {
+    style: 'currency',
+    currency: 'KES',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+});
+
+const fmtProductInt = new Intl.NumberFormat('en-KE', {
+    maximumFractionDigits: 0,
+});
+
 async function productsPage(view) {
-    view.innerHTML = '<p class="loading">Loading products…</p>';
+    view.innerHTML = `
+        <section class="prod-page">
+            <div class="dash-skeleton" aria-busy="true" role="status">
+                <span class="dash-sr">Loading products…</span>
+                <i></i><i></i><i></i>
+            </div>
+        </section>`;
 
     try {
-        // Fetch products (and categories if endpoint is active)
         const [productsRes, categoriesRes] = await Promise.allSettled([
             window.api.get('/products'),
-            window.api.get('/categories')
+            window.api.get('/categories'),
         ]);
 
         if (productsRes.status === 'rejected') {
             throw productsRes.reason;
         }
 
-        currentProducts = productsRes.value.data || [];
+        currentProducts = productsRes.value?.data || [];
         availableCategories = categoriesRes.status === 'fulfilled'
-            ? (categoriesRes.value.data || [])
+            ? (categoriesRes.value?.data || [])
             : [];
 
         renderProductsContent(view);
     } catch (err) {
-        view.innerHTML = `<p class="error">Failed to load products: ${window.ui.escapeHtml(err.message)}</p>`;
+        view.innerHTML = `
+            <div class="card" role="alert">
+                <p class="error">Failed to load products: ${window.ui.escapeHtml(err.message)}</p>
+            </div>`;
     }
 }
 
 function renderProductsContent(view) {
-    // 1. Compute real catalog metrics
+    const esc = (v) => window.ui.escapeHtml(String(v ?? ''));
+
+    // 1. Compute live catalog metrics
     const totalSkus = currentProducts.length;
     const avgPrice = totalSkus > 0
         ? currentProducts.reduce((sum, p) => sum + (Number(p.sale_price) || 0), 0) / totalSkus
@@ -40,157 +61,253 @@ function renderProductsContent(view) {
     // Collect distinct units present in the catalog
     const distinctUnits = [...new Set(
         currentProducts
-            .map(p => String(p.unit || '').trim())
+            .map((p) => String(p.unit || '').trim())
             .filter(Boolean)
     )].sort();
 
-    // Map category IDs to names if categories exist
+    // Map category IDs to names
     const categoryMap = new Map(
-        availableCategories.map(c => [String(c.id), c.name])
+        availableCategories.map((c) => [String(c.id), c.name])
     );
 
-    // 2. Apply live search and unit filters
-    const filteredProducts = currentProducts.filter(p => {
-        const matchesSearch = !productSearchQuery ||
-            String(p.sku || '').toLowerCase().includes(productSearchQuery) ||
-            String(p.name || '').toLowerCase().includes(productSearchQuery);
+    // Count active categories represented or available
+    const activeCategoriesCount = availableCategories.length > 0
+        ? availableCategories.length
+        : new Set(currentProducts.map((p) => p.category_id).filter(Boolean)).size;
 
-        const matchesUnit = productUnitFilter === 'ALL' ||
-            String(p.unit || '').trim() === productUnitFilter;
+    // 2. Apply live search and unit filters
+    const filteredProducts = currentProducts.filter((p) => {
+        const categoryName = p.category_id && categoryMap.has(String(p.category_id))
+            ? String(categoryMap.get(String(p.category_id)))
+            : '';
+
+        const matchesSearch = !productSearchQuery
+            || String(p.sku || '').toLowerCase().includes(productSearchQuery)
+            || String(p.name || '').toLowerCase().includes(productSearchQuery)
+            || categoryName.toLowerCase().includes(productSearchQuery);
+
+        const matchesUnit = productUnitFilter === 'ALL'
+            || String(p.unit || '').trim() === productUnitFilter;
 
         return matchesSearch && matchesUnit;
     });
 
     // 3. Build table rows
-    const rowsHtml = filteredProducts.map(p => {
+    const rowsHtml = filteredProducts.map((p) => {
+        const productId = Number(p.id);
         const rawSku = String(p.sku || '');
-        const safeSku = window.ui.escapeHtml(rawSku);
-        const safeName = window.ui.escapeHtml(p.name || '');
-        const safeUnit = window.ui.escapeHtml(p.unit || 'pcs');
+        const rawName = String(p.name || '');
+        const safeSku = esc(rawSku);
+        const safeName = esc(rawName);
+        const safeUnit = esc(p.unit || 'pcs');
         const salePrice = Number(p.sale_price) || 0;
         const version = p.version !== undefined && p.version !== null ? Number(p.version) : 1;
         const categoryName = p.category_id && categoryMap.has(String(p.category_id))
-            ? window.ui.escapeHtml(categoryMap.get(String(p.category_id)))
-            : null;
+            ? esc(categoryMap.get(String(p.category_id)))
+            : '<span class="dash-muted">Uncategorized</span>';
 
         return `
-            <tr>
+            <tr data-product-id="${productId}" data-sku="${safeSku}" data-name="${safeName}">
                 <td>
-                    <strong>${safeSku}</strong>
-                    ${categoryName ? `<div style="font-size: 11px; color: var(--text-muted);">${categoryName}</div>` : ''}
+                    <span class="dash-sku">${safeSku}</span>
                 </td>
-                <td>${safeName}</td>
+                <td>
+                    <strong>${safeName}</strong>
+                </td>
+                <td>${categoryName}</td>
                 <td><span class="badge">${safeUnit}</span></td>
-                <td class="num">$${salePrice.toFixed(2)}</td>
+                <td class="num"><strong>${esc(fmtProductMoney.format(salePrice))}</strong></td>
                 <td class="num" style="color: var(--text-muted);">v${version}</td>
-            </tr>
-        `;
+                <td class="num">
+                    <button type="button"
+                            class="prod-action-btn"
+                            data-movements-id="${productId}"
+                            data-movements-sku="${safeSku}"
+                            data-movements-name="${safeName}">
+                        Movements
+                    </button>
+                </td>
+            </tr>`;
     }).join('');
 
-    const tableHtml = currentProducts.length === 0
+    const unitPillsHtml = distinctUnits.length > 1
         ? `
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>SKU</th>
-                            <th>Name</th>
-                            <th>Unit</th>
-                            <th class="num">Sale Price</th>
-                            <th class="num">Version</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td colspan="5" style="text-align: center; padding: 24px; color: var(--text-muted);">
-                                No products yet. Use the form above to add your first SKU.
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        `
-        : `
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px; flex-wrap: wrap;">
-                <h2 style="margin: 0;">Product Catalog (${filteredProducts.length}${filteredProducts.length !== totalSkus ? ` of ${totalSkus}` : ''})</h2>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    ${distinctUnits.length > 1 ? `
-                        <select id="product-unit-filter" style="padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface, #fff);">
-                            <option value="ALL" ${productUnitFilter === 'ALL' ? 'selected' : ''}>All Units</option>
-                            ${distinctUnits.map(u => `
-                                <option value="${window.ui.escapeHtml(u)}" ${productUnitFilter === u ? 'selected' : ''}>${window.ui.escapeHtml(u)}</option>
-                            `).join('')}
-                        </select>
-                    ` : ''}
-                    <input
-                        id="product-search-input"
-                        type="text"
-                        value="${window.ui.escapeHtml(productSearchQuery)}"
-                        placeholder="Search SKU or product name..."
-                        style="padding: 6px 12px; border: 1px solid var(--border); border-radius: 4px;"
-                    >
-                </div>
-            </div>
+            <div class="dash-seg" role="group" aria-label="Filter by unit">
+                <button type="button" data-unit-pill="ALL" aria-pressed="${productUnitFilter === 'ALL'}">
+                    All <span class="dash-count">(${totalSkus})</span>
+                </button>
+                ${distinctUnits.map((u) => {
+                    const count = currentProducts.filter((p) => String(p.unit || '').trim() === u).length;
+                    return `
+                        <button type="button"
+                                data-unit-pill="${esc(u)}"
+                                aria-pressed="${productUnitFilter === u}">
+                            ${esc(u)} <span class="dash-count">(${count})</span>
+                        </button>`;
+                }).join('')}
+            </div>`
+        : '';
 
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>SKU</th>
-                            <th>Name</th>
-                            <th>Unit</th>
-                            <th class="num">Sale Price</th>
-                            <th class="num">Version</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${filteredProducts.length === 0
-                            ? '<tr><td colspan="5" style="text-align: center; padding: 24px; color: var(--text-muted);">No products match your search criteria.</td></tr>'
-                            : rowsHtml}
-                    </tbody>
-                </table>
-            </div>
-        `;
+    const catalogSectionHtml = currentProducts.length === 0
+        ? `
+            <section class="dash-inventory-panel">
+                <div class="dash-panel-head">
+                    <div>
+                        <h2>Product Catalog</h2>
+                        <p>No products yet. Use the form above to add your first SKU.</p>
+                    </div>
+                </div>
+            </section>`
+        : `
+            <section class="dash-inventory-panel" aria-label="Product catalog">
+                <div class="dash-panel-head">
+                    <div>
+                        <h2>Product Catalog</h2>
+                        <p>
+                            Showing ${filteredProducts.length} of ${totalSkus}
+                            ${totalSkus === 1 ? 'product' : 'products'}
+                        </p>
+                    </div>
+                </div>
+
+                <div class="dash-toolbar">
+                    <div class="dash-search">
+                        <label class="dash-sr" for="product-search-input">Search products</label>
+                        <input
+                            id="product-search-input"
+                            type="search"
+                            value="${esc(productSearchQuery)}"
+                            placeholder="Search SKU, product name, or category..."
+                            autocomplete="off"
+                        >
+                    </div>
+                    ${unitPillsHtml}
+                </div>
+
+                <div class="dash-table-wrap">
+                    <table class="dash-table">
+                        <thead>
+                            <tr>
+                                <th>SKU</th>
+                                <th>Name</th>
+                                <th>Category</th>
+                                <th>Unit</th>
+                                <th class="num">Sale Price</th>
+                                <th class="num">Version</th>
+                                <th class="num">Ledger</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${filteredProducts.length === 0
+                                ? `<tr>
+                                    <td colspan="7" style="text-align: center; padding: 28px; color: var(--text-muted);">
+                                        No products match your search criteria.
+                                        <button type="button" class="link" id="product-reset-filters">Reset filters</button>
+                                    </td>
+                                   </tr>`
+                                : rowsHtml}
+                        </tbody>
+                    </table>
+                </div>
+            </section>`;
 
     view.innerHTML = `
-        <div class="page-header" style="margin-bottom: 16px;">
-            <h1>Products</h1>
-        </div>
+        <section class="dash prod-page" aria-labelledby="products-page-title">
+            <header class="dash-head">
+                <div>
+                    <h1 id="products-page-title">Products</h1>
+                    <p class="dash-sub">Manage your SKU catalog, unit pricing, and categories in Kenyan Shillings (KES).</p>
+                </div>
+            </header>
 
-        <div class="stats-grid" style="grid-template-columns: repeat(2, 1fr); margin-bottom: 16px;">
-            <div class="stat-card">
-                <div class="stat-label">Total Catalog SKUs</div>
-                <div class="stat-value">${totalSkus}</div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-label">Average Sale Price</div>
-                <div class="stat-value">SH.${avgPrice.toFixed(2)}</div>
-            </div>
-        </div>
+            <!-- 3-Card KPI Row -->
+            <section class="prod-kpis" aria-label="Catalog summary">
+                <article class="dash-overview-kpi dash-overview-kpi--hero">
+                    <div class="dash-overview-kpi__top">
+                        <span>Total Catalog SKUs</span>
+                        <span class="dash-overview-kpi__icon" aria-hidden="true">▣</span>
+                    </div>
+                    <div class="dash-overview-kpi__mid">
+                        <strong class="dash-overview-kpi__value">${fmtProductInt.format(totalSkus)}</strong>
+                    </div>
+                    <span class="dash-overview-kpi__note">
+                        Active catalog items
+                    </span>
+                </article>
 
-        <div class="form-card" style="margin-bottom: 20px;">
-            <h2 style="margin-bottom: 12px;">Add a product</h2>
-            <form id="product-form" class="form-row">
-                <label>SKU <input type="text" name="sku" required></label>
-                <label>Name <input type="text" name="name" required></label>
-                ${availableCategories.length > 0 ? `
-                    <label>Category
-                        <select name="category_id">
-                            <option value="">— None —</option>
-                            ${availableCategories.map(c => `
-                                <option value="${window.ui.escapeHtml(String(c.id))}">${window.ui.escapeHtml(c.name)}</option>
-                            `).join('')}
-                        </select>
+                <article class="dash-overview-kpi" data-color="blue">
+                    <div class="dash-overview-kpi__top">
+                        <span>Average Sale Price</span>
+                        <span class="dash-overview-kpi__icon" aria-hidden="true">◇</span>
+                    </div>
+                    <div class="dash-overview-kpi__mid">
+                        <strong class="dash-overview-kpi__value">${esc(fmtProductMoney.format(avgPrice))}</strong>
+                    </div>
+                    <span class="dash-overview-kpi__note">
+                        Across all priced SKUs
+                    </span>
+                </article>
+
+                <article class="dash-overview-kpi" data-color="orange">
+                    <div class="dash-overview-kpi__top">
+                        <span>Active Categories</span>
+                        <span class="dash-overview-kpi__icon" aria-hidden="true">▤</span>
+                    </div>
+                    <div class="dash-overview-kpi__mid">
+                        <strong class="dash-overview-kpi__value">${fmtProductInt.format(activeCategoriesCount)}</strong>
+                    </div>
+                    <span class="dash-overview-kpi__note">
+                        Organized product groups
+                    </span>
+                </article>
+            </section>
+
+            <!-- Add a Product Card -->
+            <section class="dash-panel" aria-labelledby="add-product-heading">
+                <div class="dash-panel-head">
+                    <div>
+                        <h2 id="add-product-heading">Add a Product</h2>
+                        <p>Register a new SKU with its unit of measure and retail price in KES.</p>
+                    </div>
+                </div>
+
+                <form id="product-form" class="prod-form-grid">
+                    <label>
+                        <span>SKU</span>
+                        <input type="text" name="sku" placeholder="e.g., SKU-10024" required>
                     </label>
-                ` : ''}
-                <label>Unit <input type="text" name="unit" value="pcs" required></label>
-                <label>Sale Price <input type="number" name="sale_price" step="0.01" min="0" value="0.00" required></label>
-                <button type="submit" class="primary">Add Product</button>
-            </form>
-            <p id="product-error" class="error" style="margin-top: 8px;"></p>
-        </div>
+                    <label>
+                        <span>Product Name</span>
+                        <input type="text" name="name" placeholder="e.g., Premium Maize Flour 2kg" required>
+                    </label>
+                    ${availableCategories.length > 0 ? `
+                        <label>
+                            <span>Category</span>
+                            <select name="category_id">
+                                <option value="">— Uncategorized —</option>
+                                ${availableCategories.map((c) => `
+                                    <option value="${esc(String(c.id))}">${esc(c.name)}</option>
+                                `).join('')}
+                            </select>
+                        </label>
+                    ` : ''}
+                    <label>
+                        <span>Unit</span>
+                        <input type="text" name="unit" value="pcs" placeholder="e.g., Pack, Bottle, kg" required>
+                    </label>
+                    <label>
+                        <span>Sale Price (KES)</span>
+                        <input type="number" name="sale_price" step="0.01" min="0" value="0.00" required>
+                    </label>
+                    <div class="prod-form-submit">
+                        <button type="submit" class="primary">Add Product</button>
+                    </div>
+                </form>
+                <p id="product-error" class="error" role="alert" style="margin-top: 10px;"></p>
+            </section>
 
-        ${tableHtml}
+            ${catalogSectionHtml}
+        </section>
     `;
 
     // 4. Bind form submission
@@ -207,7 +324,6 @@ function renderProductsContent(view) {
             const formData = new FormData(e.target);
             const payload = Object.fromEntries(formData);
 
-            // Clean optional empty category_id so backend doesn't receive ""
             if (!payload.category_id) {
                 delete payload.category_id;
             }
@@ -223,28 +339,68 @@ function renderProductsContent(view) {
         });
     }
 
-    // 5. Bind live search & unit filter
+    // 5. Bind live search (local + global topbar search sync)
     const searchInput = document.getElementById('product-search-input');
-    if (searchInput) {
-        searchInput.addEventListener('input', (e) => {
-            productSearchQuery = e.target.value.trim().toLowerCase();
-            const cursorPos = e.target.selectionStart;
-            renderProductsContent(view);
+    const globalSearch = document.getElementById('global-quick-search');
+
+    const handleSearchInput = (rawVal, restoreFocus = true) => {
+        productSearchQuery = rawVal.trim().toLowerCase();
+        const cursorPos = searchInput ? searchInput.selectionStart : null;
+        renderProductsContent(view);
+        if (restoreFocus) {
             const updated = document.getElementById('product-search-input');
             if (updated) {
                 updated.focus();
-                updated.setSelectionRange(cursorPos, cursorPos);
+                if (cursorPos !== null) {
+                    updated.setSelectionRange(cursorPos, cursorPos);
+                }
             }
+        }
+    };
+
+    if (searchInput) {
+        searchInput.addEventListener('input', (e) => {
+            if (globalSearch) globalSearch.value = e.target.value;
+            handleSearchInput(e.target.value, true);
         });
     }
 
-    const unitSelect = document.getElementById('product-unit-filter');
-    if (unitSelect) {
-        unitSelect.addEventListener('change', (e) => {
-            productUnitFilter = e.target.value;
+    if (globalSearch) {
+        globalSearch.oninput = (e) => {
+            handleSearchInput(e.target.value, false);
+        };
+    }
+
+    // 6. Bind unit filter pills, reset button, and Movements ledger trigger
+    view.querySelectorAll('[data-unit-pill]').forEach((pill) => {
+        pill.addEventListener('click', () => {
+            productUnitFilter = pill.dataset.unitPill;
+            renderProductsContent(view);
+        });
+    });
+
+    const resetBtn = document.getElementById('product-reset-filters');
+    if (resetBtn) {
+        resetBtn.addEventListener('click', () => {
+            productSearchQuery = '';
+            productUnitFilter = 'ALL';
+            if (globalSearch) globalSearch.value = '';
             renderProductsContent(view);
         });
     }
+
+    view.querySelectorAll('[data-movements-id]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (typeof window.openLedger === 'function') {
+                window.openLedger(
+                    Number(btn.dataset.movementsId),
+                    btn.dataset.movementsSku,
+                    btn.dataset.movementsName
+                );
+            }
+        });
+    });
 }
 
 window.registerProductsPage = () => window.router.registerRoute('/products', productsPage);

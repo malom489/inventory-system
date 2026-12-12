@@ -1,796 +1,1106 @@
 // public/js/pages/dashboard.js
 
-let currentStockLevels = [];
-let dashboardProducts = [];
-let dashboardCategories = [];
-let dashboardOrders = [];
-let dashboardRecentActivity = [];
-
-let dashboardSearchQuery = '';
-let dashboardStatusFilter = 'ALL'; // 'ALL' | 'IN_STOCK' | 'LOW_STOCK' | 'OUT_OF_STOCK'
-let dashboardChartMode = 'VALUATION'; // 'VALUATION' | 'QUANTITY'
-
-async function dashboardPage(view) {
-    view.innerHTML = '<p class="loading">Loading inventory analytics…</p>';
-
-    try {
-        // Fetch all available endpoints concurrently; non-critical endpoints degrade gracefully
-        const [stockRes, productsRes, categoriesRes, ordersRes] = await Promise.allSettled([
-            window.api.get('/stock'),
-            window.api.get('/products'),
-            window.api.get('/categories'),
-            window.api.get('/sales-orders')
-        ]);
-
-        if (stockRes.status === 'rejected') {
-            throw stockRes.reason;
-        }
-
-        currentStockLevels = stockRes.value.data || [];
-        dashboardProducts = productsRes.status === 'fulfilled' ? (productsRes.value.data || []) : [];
-        dashboardCategories = categoriesRes.status === 'fulfilled' ? (categoriesRes.value.data || []) : [];
-        dashboardOrders = ordersRes.status === 'fulfilled' ? (ordersRes.value.data || []) : [];
-
-        // Fetch recent movements for up to 5 active products to populate the Recent Activity feed
-        const topProducts = currentStockLevels.slice(0, 5);
-        if (topProducts.length > 0) {
-            const movementResults = await Promise.allSettled(
-                topProducts.map(sl =>
-                    window.api.get(`/stock/${sl.product_id}/movements`).then(res =>
-                        (res.data || []).map(m => ({ ...m, sku: sl.sku, product_name: sl.name }))
-                    )
-                )
-            );
-
-            dashboardRecentActivity = movementResults
-                .filter(r => r.status === 'fulfilled')
-                .flatMap(r => r.value)
-                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-                .slice(0, 5);
-        } else {
-            dashboardRecentActivity = [];
-        }
-
-        renderDashboardContent(view);
-    } catch (err) {
-        view.innerHTML = `<p class="error">Failed to load dashboard: ${window.ui.escapeHtml(err.message)}</p>`;
-    }
-}
-
-/* ===== SVG Chart & Barcode Helpers ===== */
-
-function buildSparklineSvg(values, strokeColor) {
-    const pts = values.length >= 2 ? values : [0, ...(values.length === 1 ? [values[0]] : [0])];
-    const max = Math.max(...pts, 1);
-    const min = Math.min(...pts, 0);
-    const range = max - min || 1;
-    const width = 92;
-    const height = 34;
-
-    const coords = pts.map((v, i) => {
-        const x = (i / (pts.length - 1)) * width;
-        const y = height - 4 - ((v - min) / range) * (height - 8);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
-
-    return `
-        <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="overflow: visible;">
-            <polyline
-                fill="none"
-                stroke="${strokeColor}"
-                stroke-width="2.2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                points="${coords.join(' ')}"
-            />
-        </svg>
-    `;
-}
-
-function buildSmoothAreaChartSvg(items, mode) {
-    const width = 640;
-    const height = 210;
-    const padLeft = 42;
-    const padRight = 16;
-    const padTop = 18;
-    const padBottom = 28;
-    const plotW = width - padLeft - padRight;
-    const plotH = height - padTop - padBottom;
-
-    if (items.length === 0) {
-        return `<div style="height:${height}px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:13px;">No inventory data available to plot.</div>`;
-    }
-
-    const slice = items.slice(0, 10);
-    const seriesA = slice.map(sl => {
-        const qty = Number(sl.qty_on_hand) || 0;
-        return mode === 'VALUATION' ? qty * (Number(sl.sale_price) || 0) : qty;
-    });
-    const seriesB = slice.map(sl => {
-        const qty = Number(sl.qty_on_hand) || 0;
-        return mode === 'VALUATION' ? qty * (Number(sl.avg_cost) || 0) : Math.max(0, qty * ((Number(sl.sale_price) - Number(sl.avg_cost)) / (Number(sl.sale_price) || 1)));
-    });
-
-    const maxVal = Math.max(...seriesA, ...seriesB, 10);
-
-    const toPoints = (arr) => {
-        if (arr.length === 1) {
-            const y = padTop + plotH - (arr[0] / maxVal) * plotH;
-            return [{ x: padLeft, y }, { x: padLeft + plotW, y }];
-        }
-        return arr.map((val, idx) => ({
-            x: padLeft + (idx / (arr.length - 1)) * plotW,
-            y: padTop + plotH - (val / maxVal) * plotH
-        }));
-    };
-
-    const buildSplinePath = (pts) => {
-        if (pts.length === 0) return '';
-        let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-        for (let i = 0; i < pts.length - 1; i++) {
-            const p0 = pts[i];
-            const p1 = pts[i + 1];
-            const cx = ((p0.x + p1.x) / 2).toFixed(1);
-            d += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
-        }
-        return d;
-    };
-
-    const ptsA = toPoints(seriesA);
-    const ptsB = toPoints(seriesB);
-    const pathA = buildSplinePath(ptsA);
-    const pathB = buildSplinePath(ptsB);
-    const areaA = `${pathA} L ${ptsA[ptsA.length - 1].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} L ${ptsA[0].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} Z`;
-    const areaB = `${pathB} L ${ptsB[ptsB.length - 1].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} L ${ptsB[0].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} Z`;
-
-    const yTicks = [0, 0.25, 0.5, 0.75, 1].map(ratio => {
-        const y = padTop + plotH - ratio * plotH;
-        const val = maxVal * ratio;
-        const label = mode === 'VALUATION'
-            ? (val >= 1000 ? `$${(val / 1000).toFixed(1)}k` : `$${val.toFixed(0)}`)
-            : val.toFixed(0);
-        return `
-            <line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${width - padRight}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3,3" />
-            <text x="${padLeft - 8}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${label}</text>
-        `;
-    }).join('');
-
-    const xLabels = slice.map((sl, idx) => {
-        const x = slice.length === 1
-            ? padLeft + plotW / 2
-            : padLeft + (idx / (slice.length - 1)) * plotW;
-        return `<text x="${x.toFixed(1)}" y="${height - 6}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${window.ui.escapeHtml(String(sl.sku || '').slice(0, 8))}</text>`;
-    }).join('');
-
-    return `
-        <svg viewBox="0 0 ${width} ${height}" style="width: 100%; height: auto; display: block;">
-            <defs>
-                <linearGradient id="grad-primary" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.26" />
-                    <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.01" />
-                </linearGradient>
-                <linearGradient id="grad-secondary" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#10b981" stop-opacity="0.22" />
-                    <stop offset="100%" stop-color="#10b981" stop-opacity="0.01" />
-                </linearGradient>
-            </defs>
-            ${yTicks}
-            <path d="${areaA}" fill="url(#grad-primary)" />
-            <path d="${areaB}" fill="url(#grad-secondary)" />
-            <path d="${pathA}" fill="none" stroke="#3b82f6" stroke-width="2.5" />
-            <path d="${pathB}" fill="none" stroke="#10b981" stroke-width="2.5" />
-            ${xLabels}
-        </svg>
-    `;
-}
-
-function buildDonutChartSvg(segments) {
-    const size = 156;
-    const cx = size / 2;
-    const cy = size / 2;
-    const radius = 56;
-    const strokeWidth = 20;
-    const circumference = 2 * Math.PI * radius;
-
-    const total = segments.reduce((sum, s) => sum + s.value, 0);
-    if (total <= 0) {
-        return `
-            <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
-                <circle cx="${cx}" cy="${cy}" r="${radius}" fill="none" stroke="var(--border)" stroke-width="${strokeWidth}" />
-                <text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="11" fill="var(--text-muted)">No Stock</text>
-            </svg>
-        `;
-    }
-
-    let offset = 0;
-    const arcs = segments.map(seg => {
-        const fraction = seg.value / total;
-        const dashLength = fraction * circumference;
-        const dashArray = `${dashLength.toFixed(2)} ${(circumference - dashLength).toFixed(2)}`;
-        const dashOffset = (-offset).toFixed(2);
-        offset += dashLength;
-
-        return `
-            <circle
-                cx="${cx}"
-                cy="${cy}"
-                r="${radius}"
-                fill="none"
-                stroke="${seg.color}"
-                stroke-width="${strokeWidth}"
-                stroke-dasharray="${dashArray}"
-                stroke-dashoffset="${dashOffset}"
-                transform="rotate(-90 ${cx} ${cy})"
-            />
-        `;
-    }).join('');
-
-    return `
-        <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
-            ${arcs}
-            <text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="14" font-weight="700" fill="var(--text)">
-                ${segments.length}
-            </text>
-            <text x="${cx}" y="${cy + 13}" text-anchor="middle" font-size="10" fill="var(--text-muted)">
-                Groups
-            </text>
-        </svg>
-    `;
-}
-
-function buildSkuBarcodeSvg(sku) {
-    const str = String(sku || '000000');
-    let bars = '';
-    let x = 0;
-    for (let i = 0; i < Math.min(str.length * 2, 22); i++) {
-        const code = str.charCodeAt(i % str.length);
-        const w = (code % 2 === 0) ? 2 : 1;
-        bars += `<rect x="${x}" y="0" width="${w}" height="18" fill="var(--text)" />`;
-        x += w + ((code % 3 === 0) ? 2 : 1);
-    }
-    return `<svg width="${Math.max(x, 48)}" height="18" viewBox="0 0 ${Math.max(x, 48)} 18" style="display:block;">${bars}</svg>`;
-}
-
-function formatRelativeTime(dateInput) {
-    const date = new Date(dateInput);
-    if (Number.isNaN(date.getTime())) return '—';
-    const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
-    if (diffSec < 60) return 'Just now';
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-    return `${Math.floor(diffSec / 86400)}d ago`;
-}
-
-function formatCompactCurrency(amount) {
-    if (amount >= 1000000) return `$${(amount / 1000000).toFixed(2)}M`;
-    if (amount >= 1000) return `$${(amount / 1000).toFixed(2)}K`;
-    return `$${amount.toFixed(2)}`;
-}
-
-/* ===== Main Dashboard Renderer ===== */
-
-function renderDashboardContent(view) {
-    // 1. Lookup maps from /products and /categories
-    const productById = new Map(dashboardProducts.map(p => [String(p.id), p]));
-    const categoryById = new Map(dashboardCategories.map(c => [String(c.id), c.name]));
-
-    // 2. Enrich stock rows with real category name and stock status
-    let totalItems = 0;
-    let totalValuation = 0;
-    let totalRetailValue = 0;
-    let inStockCount = 0;
-    let lowStockCount = 0;
-    let outOfStockCount = 0;
-
-    const categoryTotals = new Map();
-    const palette = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4'];
-
-    const enrichedStock = currentStockLevels.map(sl => {
-        const qty = Number(sl.qty_on_hand) || 0;
-        const avgCost = Number(sl.avg_cost) || 0;
-        const salePrice = Number(sl.sale_price) || 0;
-        const valuation = qty * avgCost;
-        const margin = salePrice > 0 ? ((salePrice - avgCost) / salePrice) * 100 : 0;
-
-        totalItems += qty;
-        totalValuation += valuation;
-        totalRetailValue += qty * salePrice;
-
-        let statusKey = 'IN_STOCK';
-        let statusLabel = 'In Stock';
-        let statusColor = 'var(--good)';
-        let badgeClass = 'badge-fulfilled';
-
-        if (qty <= 0) {
-            statusKey = 'OUT_OF_STOCK';
-            statusLabel = 'Out of Stock';
-            statusColor = 'var(--bad)';
-            badgeClass = 'badge-low';
-            outOfStockCount += 1;
-        } else if (qty <= 10) {
-            statusKey = 'LOW_STOCK';
-            statusLabel = 'Low Stock';
-            statusColor = 'var(--warn)';
-            badgeClass = 'badge-draft';
-            lowStockCount += 1;
-        } else {
-            inStockCount += 1;
-        }
-
-        const prod = productById.get(String(sl.product_id));
-        const catId = sl.category_id ?? prod?.category_id;
-        const categoryName = (catId && categoryById.has(String(catId)))
-            ? categoryById.get(String(catId))
-            : 'Uncategorized';
-
-        if (!categoryTotals.has(categoryName)) {
-            categoryTotals.set(categoryName, { name: categoryName, value: 0, inStock: 0, lowStock: 0, outOfStock: 0 });
-        }
-        const catEntry = categoryTotals.get(categoryName);
-        catEntry.value += valuation > 0 ? valuation : qty;
-        if (statusKey === 'IN_STOCK') catEntry.inStock += 1;
-        else if (statusKey === 'LOW_STOCK') catEntry.lowStock += 1;
-        else catEntry.outOfStock += 1;
-
-        return {
-            ...sl,
-            qty,
-            avgCost,
-            salePrice,
-            valuation,
-            margin,
-            statusKey,
-            statusLabel,
-            statusColor,
-            badgeClass,
-            categoryName
-        };
-    });
-
-    // Order KPIs from /sales-orders (if available)
-    const pendingOrdersCount = dashboardOrders.filter(o =>
-        !['fulfilled', 'cancelled', 'completed'].includes(String(o.status || '').toLowerCase())
-    ).length;
-    const fulfilledOrdersCount = dashboardOrders.filter(o =>
-        ['fulfilled', 'completed'].includes(String(o.status || '').toLowerCase())
-    ).length;
-
-    // Sparkline series derived from live rows
-    const qtySeries = enrichedStock.slice(0, 8).map(s => s.qty);
-    const valSeries = enrichedStock.slice(0, 8).map(s => s.valuation);
-    const orderSeries = dashboardOrders.slice(0, 8).map(o => Number(o.total_amount || o.total || 1));
-
-    // Donut segments by category
-    const donutSegments = [...categoryTotals.values()]
-        .sort((a, b) => b.value - a.value)
-        .slice(0, 6)
-        .map((c, idx) => ({
-            label: c.name,
-            value: c.value,
-            color: palette[idx % palette.length]
-        }));
-    const donutTotal = donutSegments.reduce((sum, s) => sum + s.value, 0);
-
-    // Stacked bar groups (by category, up to 7 groups)
-    const barGroups = [...categoryTotals.values()].slice(0, 7);
-
-    // Filtered table rows
-    const filteredStock = enrichedStock.filter(item => {
-        const matchesSearch = !dashboardSearchQuery ||
-            String(item.sku || '').toLowerCase().includes(dashboardSearchQuery) ||
-            String(item.name || '').toLowerCase().includes(dashboardSearchQuery) ||
-            String(item.categoryName || '').toLowerCase().includes(dashboardSearchQuery);
-
-        const matchesStatus = dashboardStatusFilter === 'ALL' || item.statusKey === dashboardStatusFilter;
-        return matchesSearch && matchesStatus;
-    });
-
-    const tableRowsHtml = filteredStock.map(item => {
-        const rawSku = String(item.sku || '');
-        const safeSku = window.ui.escapeHtml(rawSku);
-        const safeName = window.ui.escapeHtml(item.name || '');
-        const safeCat = window.ui.escapeHtml(item.categoryName);
-
-        return `
-            <tr onclick="window.openLedger(${Number(item.product_id)}, '${safeSku.replace(/'/g, "\\'")}')" style="cursor: pointer;">
-                <td><strong>${safeName}</strong></td>
-                <td style="color: var(--text-muted);">${safeSku}</td>
-                <td>${safeCat}</td>
-                <td class="num"><strong>${item.qty.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></td>
-                <td>
-                    <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; color: ${item.statusColor};">
-                        <span style="width: 7px; height: 7px; border-radius: 50%; background: ${item.statusColor};"></span>
-                        ${item.statusLabel}
-                    </span>
-                </td>
-                <td>
-                    ${buildSkuBarcodeSvg(rawSku)}
-                    <div style="font-size: 9px; color: var(--text-muted); letter-spacing: 1px; margin-top: 2px;">${safeSku}</div>
-                </td>
-                <td class="num">$${item.valuation.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                <td class="num">
-                    <button
-                        type="button"
-                        class="primary"
-                        style="padding: 4px 10px; font-size: 12px;"
-                        onclick="event.stopPropagation(); window.openLedger(${Number(item.product_id)}, '${safeSku.replace(/'/g, "\\'")}')"
-                    >
-                        Ledger ▾
-                    </button>
-                </td>
-            </tr>
-        `;
-    }).join('');
-
-    view.innerHTML = `
-        <div class="page-header" style="margin-bottom: 18px;">
-            <div>
-                <h1 style="margin-bottom: 2px;">Dashboard</h1>
-                <span style="font-size: 12px; color: var(--text-muted);">Real-time multi-tenant stock valuation, movement flow, and SKU health</span>
-            </div>
-            <div style="display: flex; gap: 8px; align-items: center;">
-                <input
-                    id="dashboard-global-search"
-                    type="text"
-                    value="${window.ui.escapeHtml(dashboardSearchQuery)}"
-                    placeholder="Search SKU, product, or category..."
-                    style="width: 240px;"
-                >
-            </div>
-        </div>
-
-        <!-- Row 1: 4 KPI Cards with Live Sparklines -->
-        <div class="stats-grid" style="grid-template-columns: repeat(4, 1fr); margin-bottom: 20px;">
-            <div class="stat-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
-                <div>
-                    <div class="stat-label" style="display: flex; align-items: center; gap: 6px;">
-                        <span style="display:inline-flex;width:18px;height:18px;border-radius:4px;background:#eff6ff;color:var(--accent);align-items:center;justify-content:center;font-size:11px;">■</span>
-                        Total Items
-                    </div>
-                    <div class="stat-value">${totalItems.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
-                    <div style="font-size: 11px; color: var(--good); margin-top: 4px;">Across ${enrichedStock.length} active SKUs</div>
-                </div>
-                ${buildSparklineSvg(qtySeries, '#3b82f6')}
-            </div>
-
-            <div class="stat-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;" title="Exact Valuation: $${totalValuation.toLocaleString(undefined, { minimumFractionDigits: 2 })}">
-                <div>
-                    <div class="stat-label" style="display: flex; align-items: center; gap: 6px;">
-                        <span style="display:inline-flex;width:18px;height:18px;border-radius:4px;background:#ecfdf5;color:var(--good);align-items:center;justify-content:center;font-size:11px;">$</span>
-                        Stock Value
-                    </div>
-                    <div class="stat-value">${formatCompactCurrency(totalValuation)}</div>
-                    <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">Retail: ${formatCompactCurrency(totalRetailValue)}</div>
-                </div>
-                ${buildSparklineSvg(valSeries, '#10b981')}
-            </div>
-
-            <div class="stat-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
-                <div>
-                    <div class="stat-label" style="display: flex; align-items: center; gap: 6px;">
-                        <span style="display:inline-flex;width:18px;height:18px;border-radius:4px;background:#fffbeb;color:var(--warn);align-items:center;justify-content:center;font-size:11px;">◷</span>
-                        Pending Orders
-                    </div>
-                    <div class="stat-value">${pendingOrdersCount}</div>
-                    <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">${dashboardOrders.length} total orders</div>
-                </div>
-                ${buildSparklineSvg(orderSeries, '#f59e0b')}
-            </div>
-
-            <div class="stat-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
-                <div>
-                    <div class="stat-label" style="display: flex; align-items: center; gap: 6px;">
-                        <span style="display:inline-flex;width:18px;height:18px;border-radius:4px;background:#f0fdf4;color:var(--good);align-items:center;justify-content:center;font-size:11px;">✓</span>
-                        Fulfilled Orders
-                    </div>
-                    <div class="stat-value">${fulfilledOrdersCount}</div>
-                    <div style="font-size: 11px; color: var(--good); margin-top: 4px;">${lowStockCount} low-stock alerts</div>
-                </div>
-                ${buildSparklineSvg(valSeries.slice().reverse(), '#06b6d4')}
-            </div>
-        </div>
-
-        <!-- Row 2: Inventory Flow Area Chart + Category Donut Distribution -->
-        <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 20px;">
-            <div class="card" style="padding: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
-                    <div>
-                        <h2 style="margin-bottom: 2px;">Inventory Flow & Valuation Curve</h2>
-                        <div style="display: flex; gap: 14px; font-size: 11px; color: var(--text-muted);">
-                            <span><strong style="color:#3b82f6;">●</strong> ${dashboardChartMode === 'VALUATION' ? 'Retail Value' : 'Qty on Hand'}</span>
-                            <span><strong style="color:#10b981;">●</strong> ${dashboardChartMode === 'VALUATION' ? 'Weighted Cost' : 'Gross Margin Contribution'}</span>
-                        </div>
-                    </div>
-                    <select id="dashboard-chart-mode" style="padding: 5px 10px; font-size: 12px;">
-                        <option value="VALUATION" ${dashboardChartMode === 'VALUATION' ? 'selected' : ''}>Valuation ($)</option>
-                        <option value="QUANTITY" ${dashboardChartMode === 'QUANTITY' ? 'selected' : ''}>Unit Volume</option>
-                    </select>
-                </div>
-                ${buildSmoothAreaChartSvg(enrichedStock, dashboardChartMode)}
-            </div>
-
-            <div class="card" style="padding: 20px; display: flex; flex-direction: column; justify-content: space-between;">
-                <h2 style="margin-bottom: 8px;">Stock Distribution by Category</h2>
-                <div style="display: flex; align-items: center; justify-content: center; gap: 18px; flex-wrap: wrap; my-auto;">
-                    ${buildDonutChartSvg(donutSegments)}
-                    <div style="display: flex; flex-direction: column; gap: 8px; min-width: 120px;">
-                        ${donutSegments.length === 0
-                            ? '<span style="font-size: 12px; color: var(--text-muted);">No categorized stock</span>'
-                            : donutSegments.map(seg => {
-                                const pct = donutTotal > 0 ? ((seg.value / donutTotal) * 100).toFixed(0) : 0;
-                                return `
-                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px;">
-                                        <span style="display: flex; align-items: center; gap: 6px; color: var(--text);">
-                                            <span style="width: 8px; height: 8px; border-radius: 50%; background: ${seg.color};"></span>
-                                            ${window.ui.escapeHtml(seg.label)}
-                                        </span>
-                                        <strong style="color: var(--text-muted);">${pct}%</strong>
-                                    </div>
-                                `;
-                            }).join('')}
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Row 3: Stock Health Summary + Stock Levels Overview + Recent Activity -->
-        <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 20px;">
-            <!-- Column 1: Stock Health Breakdown -->
-            <div class="card" style="padding: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
-                    <h2 style="margin: 0;">Stock Health</h2>
-                    <span style="font-size: 11px; color: var(--text-muted);">${enrichedStock.length} SKUs</span>
-                </div>
-                <div style="display: flex; flex-direction: column; gap: 14px;">
-                    <div>
-                        <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
-                            <span style="color: var(--good); font-weight: 600;">● In Stock (&gt; 10 units)</span>
-                            <strong>${inStockCount}</strong>
-                        </div>
-                        <div style="height: 7px; background: var(--main-bg); border-radius: 99px; overflow: hidden;">
-                            <div style="height: 100%; width: ${enrichedStock.length ? (inStockCount / enrichedStock.length) * 100 : 0}%; background: var(--good);"></div>
-                        </div>
-                    </div>
-                    <div>
-                        <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
-                            <span style="color: var(--warn); font-weight: 600;">● Low Stock (1–10 units)</span>
-                            <strong>${lowStockCount}</strong>
-                        </div>
-                        <div style="height: 7px; background: var(--main-bg); border-radius: 99px; overflow: hidden;">
-                            <div style="height: 100%; width: ${enrichedStock.length ? (lowStockCount / enrichedStock.length) * 100 : 0}%; background: var(--warn);"></div>
-                        </div>
-                    </div>
-                    <div>
-                        <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
-                            <span style="color: var(--bad); font-weight: 600;">● Out of Stock (0 units)</span>
-                            <strong>${outOfStockCount}</strong>
-                        </div>
-                        <div style="height: 7px; background: var(--main-bg); border-radius: 99px; overflow: hidden;">
-                            <div style="height: 100%; width: ${enrichedStock.length ? (outOfStockCount / enrichedStock.length) * 100 : 0}%; background: var(--bad);"></div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Column 2: Stock Levels Overview (Stacked Category Bars) -->
-            <div class="card" style="padding: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                    <h2 style="margin: 0;">Stock Levels Overview</h2>
-                    <span style="font-size: 11px; color: var(--text-muted);">By Category</span>
-                </div>
-                ${barGroups.length === 0
-                    ? '<p style="color: var(--text-muted); font-size: 12px; padding-top: 16px;">No category stock data yet.</p>'
-                    : `
-                        <div style="display: flex; align-items: flex-end; justify-content: space-around; height: 128px; padding-top: 12px; gap: 8px;">
-                            ${barGroups.map(g => {
-                                const total = g.inStock + g.lowStock + g.outOfStock || 1;
-                                const hIn = Math.round((g.inStock / total) * 90);
-                                const hLow = Math.round((g.lowStock / total) * 90);
-                                const hOut = Math.round((g.outOfStock / total) * 90);
-                                return `
-                                    <div style="display: flex; flex-direction: column; align-items: center; flex: 1; min-width: 0;">
-                                        <div style="width: 18px; display: flex; flex-direction: column-reverse; border-radius: 4px; overflow: hidden; background: var(--main-bg);">
-                                            <div style="height: ${hIn}px; background: #3b82f6;" title="In Stock: ${g.inStock}"></div>
-                                            <div style="height: ${hLow}px; background: #f59e0b;" title="Low Stock: ${g.lowStock}"></div>
-                                            <div style="height: ${hOut}px; background: #ef4444;" title="Out of Stock: ${g.outOfStock}"></div>
-                                        </div>
-                                        <span style="font-size: 10px; color: var(--text-muted); margin-top: 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                                            ${window.ui.escapeHtml(g.name)}
-                                        </span>
-                                    </div>
-                                `;
-                            }).join('')}
-                        </div>
-                    `}
-            </div>
-
-            <!-- Column 3: Recent Activity Feed -->
-            <div class="card" style="padding: 20px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                    <h2 style="margin: 0;">Recent Activity</h2>
-                    <span style="font-size: 11px; color: var(--text-muted);">Latest Movements</span>
-                </div>
-                ${dashboardRecentActivity.length === 0
-                    ? '<p style="color: var(--text-muted); font-size: 12px; padding-top: 12px;">No stock movements recorded yet.</p>'
-                    : `
-                        <div style="display: flex; flex-direction: column; gap: 10px;">
-                            ${dashboardRecentActivity.map(act => {
-                                const delta = Number(act.qty_change) || 0;
-                                const isPos = delta > 0;
-                                const badgeBg = isPos ? '#d1fae5' : '#fee2e2';
-                                const badgeColor = isPos ? '#065f46' : '#991b1b';
-                                return `
-                                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
-                                        <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
-                                            <span style="padding: 2px 6px; border-radius: 4px; font-weight: 700; font-size: 10px; background: ${badgeBg}; color: ${badgeColor};">
-                                                ${isPos ? `+${delta}` : delta}
-                                            </span>
-                                            <div style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                                                <strong>${window.ui.escapeHtml(act.sku)}</strong>
-                                                <span style="color: var(--text-muted);"> · ${window.ui.escapeHtml(act.ref_type || 'Adjustment')}</span>
-                                            </div>
-                                        </div>
-                                        <span style="font-size: 11px; color: var(--text-muted); white-space: nowrap; margin-left: 8px;">
-                                            ${formatRelativeTime(act.created_at)}
-                                        </span>
-                                    </div>
-                                `;
-                            }).join('')}
-                        </div>
-                    `}
-            </div>
-        </div>
-
-        <!-- Row 4: Inventory Items Table -->
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px; flex-wrap: wrap;">
-            <h2 style="margin: 0;">Inventory Items (${filteredStock.length})</h2>
-            <div style="display: flex; gap: 8px; align-items: center;">
-                <select id="dashboard-status-filter" style="padding: 6px 12px;">
-                    <option value="ALL" ${dashboardStatusFilter === 'ALL' ? 'selected' : ''}>Filter Item: All (${enrichedStock.length})</option>
-                    <option value="IN_STOCK" ${dashboardStatusFilter === 'IN_STOCK' ? 'selected' : ''}>In Stock (${inStockCount})</option>
-                    <option value="LOW_STOCK" ${dashboardStatusFilter === 'LOW_STOCK' ? 'selected' : ''}>Low Stock (${lowStockCount})</option>
-                    <option value="OUT_OF_STOCK" ${dashboardStatusFilter === 'OUT_OF_STOCK' ? 'selected' : ''}>Out of Stock (${outOfStockCount})</option>
-                </select>
-            </div>
-        </div>
-
-        <div class="table-wrap">
-            <table>
-                <thead>
-                    <tr>
-                        <th>Product</th>
-                        <th>SKU</th>
-                        <th>Category</th>
-                        <th class="num">Current Stock</th>
-                        <th>Status</th>
-                        <th>Barcode Data</th>
-                        <th class="num">Valuation</th>
-                        <th class="num">Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${currentStockLevels.length === 0
-                        ? '<tr><td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted);">No stock received yet. Go to "Stock" to receive inventory.</td></tr>'
-                        : filteredStock.length === 0
-                            ? '<tr><td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted);">No inventory items match your current filter.</td></tr>'
-                            : tableRowsHtml}
-                </tbody>
-            </table>
-        </div>
-    `;
-
-    // Bind live search input
-    const searchInput = document.getElementById('dashboard-global-search');
-    if (searchInput) {
-        searchInput.addEventListener('input', (e) => {
-            dashboardSearchQuery = e.target.value.trim().toLowerCase();
-            const cursorPos = e.target.selectionStart;
-            renderDashboardContent(view);
-            const updated = document.getElementById('dashboard-global-search');
-            if (updated) {
-                updated.focus();
-                updated.setSelectionRange(cursorPos, cursorPos);
-            }
-        });
-    }
-
-    // Bind status filter dropdown
-    const statusSelect = document.getElementById('dashboard-status-filter');
-    if (statusSelect) {
-        statusSelect.addEventListener('change', (e) => {
-            dashboardStatusFilter = e.target.value;
-            renderDashboardContent(view);
-        });
-    }
-
-    // Bind chart mode selector
-    const chartSelect = document.getElementById('dashboard-chart-mode');
-    if (chartSelect) {
-        chartSelect.addEventListener('change', (e) => {
-            dashboardChartMode = e.target.value;
-            renderDashboardContent(view);
-        });
-    }
-}
-
-/* ===== Slide-Out Stock Movement Ledger Drawer ===== */
-window.openLedger = async function(productId, sku) {
-    let panel = document.getElementById('ledger-panel');
-    if (!panel) {
-        panel = document.createElement('div');
-        panel.id = 'ledger-panel';
-        panel.className = 'ledger-panel';
-        document.body.appendChild(panel);
-    }
-
-    const safeSku = window.ui.escapeHtml(sku);
-
-    panel.innerHTML = `
-        <div class="ledger-header">
-            <div><h3 style="font-size: 14px; margin: 0;">Stock Movement Ledger: ${safeSku}</h3></div>
-            <button class="link" onclick="document.getElementById('ledger-panel').classList.remove('open')">✕</button>
-        </div>
-        <div style="padding: 16px;"><p class="loading">Loading movements…</p></div>
-    `;
-    setTimeout(() => panel.classList.add('open'), 10);
-
-    try {
-        const response = await window.api.get(`/stock/${productId}/movements`);
-        const movements = response.data || [];
-
-        const rows = movements.map(m => {
-            const qtyChange = Number(m.qty_change) || 0;
-            const isPositive = qtyChange > 0;
-            const qtyColor = isPositive ? 'var(--good)' : 'var(--bad)';
-            const qtyString = isPositive ? `+${qtyChange}` : `${qtyChange}`;
-            const date = window.ui.escapeHtml(new Date(m.created_at).toLocaleString());
-            const refType = window.ui.escapeHtml(m.ref_type || '—');
-
-            return `
-                <tr>
-                    <td style="padding: 8px; color: var(--text-muted); font-size: 11px;">${date}</td>
-                    <td class="num" style="padding: 8px; color: ${qtyColor}; font-weight: 600;">${qtyString}</td>
-                    <td class="num" style="padding: 8px;">$${(Number(m.unit_cost) || 0).toFixed(2)}</td>
-                    <td style="padding: 8px; font-size: 11px;">${refType}</td>
-                </tr>
-            `;
-        }).join('');
-
-        panel.innerHTML = `
-            <div class="ledger-header">
-                <div><h3 style="font-size: 14px; margin: 0;">Stock Movement Ledger: ${safeSku}</h3></div>
-                <button class="link" onclick="document.getElementById('ledger-panel').classList.remove('open')">✕</button>
-            </div>
-            <div style="padding: 16px;">
-                <div style="display: flex; justify-content: space-between; margin-bottom: 14px;">
-                    <span style="font-size: 12px; font-weight: 600;">Immutable Audit Log (${movements.length})</span>
-                </div>
-                <table style="font-size: 12px;">
-                    <thead>
-                        <tr>
-                            <th style="padding: 8px;">Date</th>
-                            <th class="num" style="padding: 8px;">Qty</th>
-                            <th class="num" style="padding: 8px;">Unit Cost</th>
-                            <th style="padding: 8px;">Transaction</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${movements.length === 0 ? '<tr><td colspan="4" style="text-align:center; padding: 16px;">No movements found.</td></tr>' : rows}
-                    </tbody>
-                </table>
-            </div>
-        `;
-    } catch (err) {
-        panel.innerHTML = `
-            <div class="ledger-header">
-                <div><h3 style="font-size: 14px; margin: 0;">Stock Movement Ledger: ${safeSku}</h3></div>
-                <button class="link" onclick="document.getElementById('ledger-panel').classList.remove('open')">✕</button>
-            </div>
-            <div style="padding: 16px;">
-                <p class="error">Failed to load ledger: ${window.ui.escapeHtml(err.message)}</p>
-            </div>
-        `;
-    }
+// ==========================================
+// 1. Configuration & Constants
+// ==========================================
+const LOW_MARGIN_PCT = 15;
+const SEARCH_DEBOUNCE_MS = 150;
+let CURRENCY = 'KES';
+
+// ==========================================
+// 2. Formatting Helpers (Kenyan Shillings)
+// ==========================================
+const esc = (v) => {
+    const s = String(v ?? '');
+    if (window.ui?.escapeHtml) return window.ui.escapeHtml(s);
+    return s.replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+    }[c]));
 };
 
-window.registerDashboardPage = () => window.router.registerRoute('/dashboard', dashboardPage);
+const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+};
+
+let fmtMoney = new Intl.NumberFormat('en-KE', {
+    style: 'currency',
+    currency: CURRENCY,
+    maximumFractionDigits: 0,
+});
+
+let fmtMoneyCompact = new Intl.NumberFormat('en-KE', {
+    style: 'currency',
+    currency: CURRENCY,
+    notation: 'compact',
+    maximumFractionDigits: 1,
+});
+
+function setCurrency(currency) {
+    if (!currency || currency === CURRENCY) return;
+
+    try {
+        CURRENCY = String(currency).toUpperCase();
+        fmtMoney = new Intl.NumberFormat('en-KE', {
+            style: 'currency',
+            currency: CURRENCY,
+            maximumFractionDigits: 0,
+        });
+        fmtMoneyCompact = new Intl.NumberFormat('en-KE', {
+            style: 'currency',
+            currency: CURRENCY,
+            notation: 'compact',
+            maximumFractionDigits: 1,
+        });
+    } catch {
+        CURRENCY = 'KES';
+    }
+}
+
+const fmtQty = new Intl.NumberFormat('en-KE', {
+    maximumFractionDigits: 4,
+});
+
+const fmtDate = new Intl.DateTimeFormat('en-KE', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+});
+
+const fmtPct = (n) => `${n.toFixed(1)}%`;
+const fmtSigned = (n) => (n > 0 ? '+' : '') + fmtQty.format(n);
+
+const parseUtc = (s) => {
+    const t = String(s ?? '');
+    const d = new Date(
+        /[zZ]|[+-]\d\d:?\d\d$/.test(t) ? t : `${t.replace(' ', 'T')}Z`
+    );
+    return Number.isNaN(d.getTime()) ? null : d;
+};
+
+function parseLocalDateTime(value) {
+    const text = String(value ?? '').replace(' ', 'T');
+    const date = new Date(text);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+
+const labelize = (s) => {
+    const t = String(s ?? '').replace(/_/g, ' ').trim();
+    return t ? t[0].toUpperCase() + t.slice(1) : 'Unknown';
+};
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+const debounce = (fn, ms) => {
+    let t;
+    return (...a) => {
+        clearTimeout(t);
+        t = setTimeout(() => fn(...a), ms);
+    };
+};
+
+function localDateKey(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+// ==========================================
+// 3. Inventory Data Processing
+// ==========================================
+function enrich(sl) {
+    const qty = num(sl.qty_on_hand);
+    const cost = num(sl.avg_cost);
+    const price = num(sl.sale_price);
+
+    return {
+        id: num(sl.product_id),
+        sku: String(sl.sku ?? ''),
+        name: String(sl.name ?? ''),
+        qty,
+        cost,
+        price,
+        reserved: sl.qty_reserved == null ? null : num(sl.qty_reserved),
+        value: qty * cost,
+        retail: qty * price,
+        margin: price > 0 ? ((price - cost) / price) * 100 : null,
+    };
+}
+
+const isLow = (r) => r.margin !== null && r.margin < LOW_MARGIN_PCT;
+const isOut = (r) => r.qty <= 0;
+const sum = (rows, key) => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+
+function weightedMargin(rows) {
+    const priced = rows.filter((r) => r.price > 0);
+    const retail = sum(priced, 'retail');
+    return retail > 0 ? ((retail - sum(priced, 'value')) / retail) * 100 : null;
+}
+
+// ==========================================
+// 4. Inventory Table Columns & Helpers
+// ==========================================
+const COLUMNS = [
+    { key: 'sku', label: 'SKU', type: 'text' },
+    { key: 'name', label: 'Product', type: 'text' },
+    { key: 'qty', label: 'On hand', type: 'num' },
+    { key: 'cost', label: 'Avg cost', type: 'num', needsCost: true },
+    { key: 'price', label: 'Sale price', type: 'num' },
+    { key: 'value', label: 'Stock value', type: 'num', needsCost: true },
+    { key: 'margin', label: 'Gross margin', type: 'margin', needsCost: true },
+];
+
+function compare(a, b, { key, dir }) {
+    const x = a[key];
+    const y = b[key];
+
+    if (x == null && y == null) return a.sku.localeCompare(b.sku);
+    if (x == null) return 1;
+    if (y == null) return -1;
+
+    const result = typeof x === 'string'
+        ? x.localeCompare(y, undefined, { numeric: true, sensitivity: 'base' })
+        : x - y;
+
+    return (dir === 'asc' ? result : -result) || a.sku.localeCompare(b.sku);
+}
+
+function marginCell(r) {
+    if (r.margin === null) return '<span class="dash-muted">No price</span>';
+
+    const level = isLow(r) ? 'low' : 'ok';
+    const width = (Math.max(0, Math.min(r.margin, 60)) / 60) * 64;
+
+    return `
+        <span class="dash-margin" data-level="${level}">
+            <svg class="dash-bar" width="64" height="6" viewBox="0 0 64 6" aria-hidden="true">
+                <rect class="dash-bar__track" width="64" height="6" rx="3"/>
+                <rect class="dash-bar__fill" width="${width.toFixed(1)}" height="6" rx="3"/>
+            </svg>
+            <span class="dash-margin__value">${fmtPct(r.margin)}</span>
+            ${level === 'low' ? '<span class="dash-flag">Low</span>' : ''}
+        </span>`;
+}
+
+function cell(col, r) {
+    switch (col.key) {
+        case 'sku':
+            return `
+                <td>
+                    <button type="button" class="dash-sku" aria-haspopup="dialog">
+                        ${esc(r.sku)}
+                    </button>
+                </td>`;
+        case 'name':
+            return `<td class="dash-name"><strong>${esc(r.name)}</strong></td>`;
+        case 'qty':
+            return `<td class="num${isOut(r) ? ' is-zero' : ''}">${fmtQty.format(r.qty)}</td>`;
+        case 'cost':
+            return `<td class="num">${fmtMoney.format(r.cost)}</td>`;
+        case 'price':
+            return `<td class="num">${r.price > 0 ? fmtMoney.format(r.price) : '<span class="dash-muted">&mdash;</span>'}</td>`;
+        case 'value':
+            return `<td class="num"><strong>${fmtMoney.format(r.value)}</strong></td>`;
+        case 'margin':
+            return `<td>${marginCell(r)}</td>`;
+        default:
+            return '<td></td>';
+    }
+}
+
+function footerCell(col, shown) {
+    switch (col.key) {
+        case 'sku':
+            return `<td colspan="2">Total for ${shown.length} ${shown.length === 1 ? 'product' : 'products'} shown</td>`;
+        case 'name':
+            return '';
+        case 'qty':
+            return `<td class="num">${fmtQty.format(sum(shown, 'qty'))}</td>`;
+        case 'value':
+            return `<td class="num">${fmtMoney.format(sum(shown, 'value'))}</td>`;
+        case 'margin': {
+            const margin = weightedMargin(shown);
+            return `<td>${margin === null ? '' : fmtPct(margin)}</td>`;
+        }
+        default:
+            return '<td></td>';
+    }
+}
+
+// ==========================================
+// 5. Stock Movements Drawer
+// ==========================================
+const ledger = {
+    overlay: null,
+    panel: null,
+    opener: null,
+    seq: 0,
+
+    frame(sku, name, body) {
+        return `
+            <header class="dash-drawer__head">
+                <div>
+                    <h2 id="dash-drawer-title">${esc(sku)}</h2>
+                    ${name ? `<p class="dash-muted">${esc(name)}</p>` : ''}
+                </div>
+                <button type="button" class="dash-iconbtn" data-close aria-label="Close stock movements">
+                    &times;
+                </button>
+            </header>
+            <div class="dash-drawer__body">${body}</div>`;
+    },
+
+    ensure() {
+        if (this.panel) return;
+        this.overlay = document.createElement('div');
+        this.overlay.className = 'dash-overlay';
+        this.overlay.addEventListener('click', () => this.close());
+
+        this.panel = document.createElement('aside');
+        this.panel.className = 'dash-drawer';
+        this.panel.setAttribute('role', 'dialog');
+        this.panel.setAttribute('aria-modal', 'true');
+        this.panel.setAttribute('aria-labelledby', 'dash-drawer-title');
+        this.panel.tabIndex = -1;
+
+        this.panel.addEventListener('click', (e) => {
+            if (e.target.closest('[data-close]')) this.close();
+        });
+
+        document.body.append(this.overlay, this.panel);
+    },
+
+    onKey(e) {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            this.close();
+            return;
+        }
+        if (e.key !== 'Tab') return;
+
+        const items = [...this.panel.querySelectorAll('button, [href], input, select, textarea')]
+            .filter((el) => !el.disabled);
+
+        if (!items.length) {
+            e.preventDefault();
+            this.panel.focus();
+            return;
+        }
+
+        const first = items[0];
+        const last = items[items.length - 1];
+
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === this.panel)) {
+            e.preventDefault();
+            last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+        }
+    },
+
+    movementsHtml(list) {
+        if (!list.length) {
+            return `<p class="dash-empty-note">No movements recorded for this product yet.</p>`;
+        }
+
+        const inTotal = list.reduce((t, m) => t + Math.max(num(m.qty_change), 0), 0);
+        const outTotal = list.reduce((t, m) => t + Math.min(num(m.qty_change), 0), 0);
+
+        const rows = list.map((movement) => {
+            const quantity = num(movement.qty_change);
+            const date = parseUtc(movement.created_at);
+            return `
+                <tr>
+                    <td>${date ? esc(fmtDate.format(date)) : '&mdash;'}</td>
+                    <td>${esc(labelize(movement.ref_type))}</td>
+                    <td class="num dash-qty" data-dir="${quantity >= 0 ? 'in' : 'out'}">
+                        ${fmtSigned(quantity)}
+                    </td>
+                    <td class="num">${fmtMoney.format(num(movement.unit_cost))}</td>
+                </tr>`;
+        }).join('');
+
+        return `
+            <p class="dash-status">
+                ${list.length} ${list.length === 1 ? 'entry' : 'entries'}.
+                <span class="dash-qty" data-dir="in">${fmtSigned(inTotal)} in</span>,
+                <span class="dash-qty" data-dir="out">${fmtQty.format(outTotal)} out</span>.
+            </p>
+            <div class="dash-table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th scope="col">Date</th>
+                            <th scope="col">Type</th>
+                            <th scope="col" class="num">Qty</th>
+                            <th scope="col" class="num">Unit cost</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rows}</tbody>
+                </table>
+            </div>`;
+    },
+
+    async open(productId, sku, name = '') {
+        this.ensure();
+        const mine = ++this.seq;
+        this.opener = document.activeElement;
+
+        this.panel.innerHTML = this.frame(
+            sku,
+            name,
+            '<p class="dash-muted" role="status">Loading movements…</p>'
+        );
+
+        this.overlay.classList.add('is-open');
+        this.panel.classList.add('is-open');
+        document.addEventListener('keydown', this.onKeyBound);
+        this.panel.querySelector('[data-close]').focus();
+
+        const body = this.panel.querySelector('.dash-drawer__body');
+        try {
+            const res = await window.api.get(`/stock/${encodeURIComponent(productId)}/movements`);
+            if (mine === this.seq) {
+                body.innerHTML = this.movementsHtml(res?.data ?? []);
+            }
+        } catch (err) {
+            if (mine === this.seq) {
+                body.innerHTML = `<p class="error" role="alert">Could not load movements: ${esc(err.message)}</p>`;
+            }
+        }
+    },
+
+    close() {
+        if (!this.panel?.classList.contains('is-open')) return;
+        this.seq++;
+        this.overlay.classList.remove('is-open');
+        this.panel.classList.remove('is-open');
+        document.removeEventListener('keydown', this.onKeyBound);
+        if (this.opener?.isConnected) this.opener.focus();
+        this.opener = null;
+    },
+};
+ledger.onKeyBound = (e) => ledger.onKey(e);
+
+// ==========================================
+// 6. Quantro KPI Row (Dark Hero + 3 Cards)
+// ==========================================
+function renderOverviewKpis(data, stockRows) {
+    const inventory = data.inventory ?? {};
+    const today = data.sales?.today ?? {};
+
+    const products = num(inventory.total_products?.total_products ?? stockRows.length);
+    const stockValue = num(inventory.total_stock_value?.total_stock_value);
+    const lowStock = num(inventory.low_stock_count?.low_stock_count);
+    const todaySales = num(today.total_sales);
+    const orders = num(today.orders_count);
+    const margin = weightedMargin(stockRows);
+
+    return `
+        <section class="dash-overview-kpis" aria-label="Business overview">
+            <!-- Hero Dark Card: Today's Revenue -->
+            <article class="dash-overview-kpi dash-overview-kpi--hero">
+                <div class="dash-overview-kpi__top">
+                    <span>Today's Revenue</span>
+                    <span class="dash-overview-kpi__icon" aria-hidden="true">↗</span>
+                </div>
+                <div class="dash-overview-kpi__mid">
+                    <strong class="dash-overview-kpi__value">${esc(fmtMoney.format(todaySales))}</strong>
+                    <svg width="68" height="28" viewBox="0 0 68 28" fill="none" aria-hidden="true">
+                        <path d="M2 22 C14 20, 20 11, 30 14 C40 17, 46 6, 56 8 C61 9, 64 5, 66 3"
+                              stroke="#fb923c" stroke-width="2.4" stroke-linecap="round"/>
+                    </svg>
+                </div>
+                <span class="dash-overview-kpi__note">
+                    <span class="dash-trend-up">${plural(orders, 'order')}</span> recorded today
+                </span>
+            </article>
+
+            <!-- Card 2: Total Stock Value -->
+            <article class="dash-overview-kpi" data-color="blue">
+                <div class="dash-overview-kpi__top">
+                    <span>Total Stock Value</span>
+                    <span class="dash-overview-kpi__icon" aria-hidden="true">◇</span>
+                </div>
+                <div class="dash-overview-kpi__mid">
+                    <strong class="dash-overview-kpi__value">${esc(fmtMoney.format(stockValue))}</strong>
+                </div>
+                <span class="dash-overview-kpi__note">
+                    ${margin !== null
+                        ? `<span class="dash-trend-up">${fmtPct(margin)}</span> weighted gross margin`
+                        : 'Inventory value at cost'}
+                </span>
+            </article>
+
+            <!-- Card 3: Total Products -->
+            <article class="dash-overview-kpi" data-color="purple">
+                <div class="dash-overview-kpi__top">
+                    <span>Total Products</span>
+                    <span class="dash-overview-kpi__icon" aria-hidden="true">▦</span>
+                </div>
+                <div class="dash-overview-kpi__mid">
+                    <strong class="dash-overview-kpi__value">${fmtQty.format(products)}</strong>
+                </div>
+                <span class="dash-overview-kpi__note">
+                    Active SKUs in catalogue
+                </span>
+            </article>
+
+            <!-- Card 4: Low Stock Items -->
+            <article class="dash-overview-kpi" data-color="orange">
+                <div class="dash-overview-kpi__top">
+                    <span>Low Stock Alerts</span>
+                    <span class="dash-overview-kpi__icon" aria-hidden="true">!</span>
+                </div>
+                <div class="dash-overview-kpi__mid">
+                    <strong class="dash-overview-kpi__value">${fmtQty.format(lowStock)}</strong>
+                </div>
+                <span class="dash-overview-kpi__note">
+                    ${lowStock > 0
+                        ? `<span class="dash-trend-warn">Needs restock</span> below reorder level`
+                        : 'All stock levels healthy'}
+                </span>
+            </article>
+        </section>`;
+}
+
+// ==========================================
+// 7. Interactive 7-Day Revenue Area Chart
+// ==========================================
+function buildSalesSeries(rows) {
+    const salesByDate = new Map();
+    const ordersByDate = new Map();
+
+    rows.forEach((row) => {
+        const key = String(row.sale_date);
+        salesByDate.set(key, num(row.total_sales));
+        ordersByDate.set(key, num(row.orders_count ?? 0));
+    });
+
+    const today = new Date();
+    const series = [];
+
+    for (let i = 6; i >= 0; i--) {
+        const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+        const key = localDateKey(date);
+        series.push({
+            key,
+            label: date.toLocaleDateString('en-KE', { weekday: 'short', day: 'numeric' }),
+            amount: salesByDate.get(key) ?? 0,
+            orders: ordersByDate.get(key) ?? 0,
+        });
+    }
+    return series;
+}
+
+function renderSalesChartHtml(series, mode = 'revenue') {
+    const width = 680;
+    const height = 225;
+    const left = 64;
+    const right = 20;
+    const top = 22;
+    const bottom = 36;
+
+    const chartWidth = width - left - right;
+    const chartHeight = height - top - bottom;
+
+    const values = series.map((item) => (mode === 'orders' ? item.orders : item.amount));
+    const maxValue = Math.max(...values, 1);
+
+    const points = series.map((item, index) => {
+        const val = mode === 'orders' ? item.orders : item.amount;
+        const x = left + (index / (series.length - 1)) * chartWidth;
+        const y = top + chartHeight - (val / maxValue) * chartHeight;
+        return { ...item, val, x, y };
+    });
+
+    // Smooth curve path
+    let linePath = `M ${points[0].x} ${points[0].y}`;
+    for (let i = 0; i < points.length - 1; i++) {
+        const curr = points[i];
+        const next = points[i + 1];
+        const midX = (curr.x + next.x) / 2;
+        linePath += ` C ${midX} ${curr.y}, ${midX} ${next.y}, ${next.x} ${next.y}`;
+    }
+
+    const areaPath = `
+        ${linePath}
+        L ${points[points.length - 1].x} ${top + chartHeight}
+        L ${points[0].x} ${top + chartHeight}
+        Z`;
+
+    const grid = [0, 0.5, 1].map((fraction) => {
+        const y = top + chartHeight * fraction;
+        const value = maxValue * (1 - fraction);
+        const formatted = mode === 'orders'
+            ? fmtQty.format(Math.round(value))
+            : fmtMoneyCompact.format(value);
+
+        return `
+            <line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}" class="dash-chart-grid"/>
+            <text x="${left - 10}" y="${y + 4}" text-anchor="end" class="dash-chart-axis">
+                ${esc(formatted)}
+            </text>`;
+    }).join('');
+
+    const labels = points.map((p) => `
+        <text x="${p.x}" y="${height - 8}" text-anchor="middle" class="dash-chart-label">
+            ${esc(p.label)}
+        </text>`).join('');
+
+    const circles = points.map((p) => {
+        const displayVal = mode === 'orders'
+            ? plural(p.val, 'order')
+            : fmtMoney.format(p.val);
+        return `
+            <circle cx="${p.x}" cy="${p.y}" r="4.5"
+                    class="dash-chart-point"
+                    data-tip="${esc(`${p.label}: ${displayVal}`)}">
+                <title>${esc(`${p.label}: ${displayVal}`)}</title>
+            </circle>`;
+    }).join('');
+
+    const latestPoint = points[points.length - 1];
+    const defaultTip = mode === 'orders'
+        ? `${latestPoint.label}: ${plural(latestPoint.val, 'order')}`
+        : `${latestPoint.label}: ${fmtMoney.format(latestPoint.val)}`;
+
+    return `
+        <div class="dash-chart-tooltip" data-chart-tip>${esc(defaultTip)}</div>
+        <svg class="dash-sales-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="7-day sales overview">
+            <defs>
+                <linearGradient id="quantroAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#ea580c" stop-opacity="0.24"/>
+                    <stop offset="100%" stop-color="#ea580c" stop-opacity="0.0"/>
+                </linearGradient>
+            </defs>
+            ${grid}
+            <path d="${areaPath}" fill="url(#quantroAreaGrad)"/>
+            <path d="${linePath}" class="dash-chart-line"/>
+            ${circles}
+            ${labels}
+        </svg>`;
+}
+
+function renderSalesPanel(rows) {
+    const series = buildSalesSeries(rows ?? []);
+    const total = series.reduce((s, item) => s + item.amount, 0);
+
+    return `
+        <section class="dash-panel dash-sales-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Revenue Overview</h2>
+                    <p>7-day total: <strong>${esc(fmtMoney.format(total))}</strong></p>
+                </div>
+                <div class="dash-pill-toggle" role="group" aria-label="Chart metric">
+                    <button type="button" data-chart-mode="revenue" aria-pressed="true">Revenue</button>
+                    <button type="button" data-chart-mode="orders" aria-pressed="false">Orders</button>
+                </div>
+            </div>
+            <div class="dash-chart-wrap" data-chart-container>
+                ${renderSalesChartHtml(series, 'revenue')}
+            </div>
+        </section>`;
+}
+
+// ==========================================
+// 8. Inventory Health Donut Card
+// ==========================================
+function renderStockHealthDonut(stockRows, totalStockValue) {
+    const healthy = stockRows.filter((r) => !isOut(r) && !isLow(r)).length;
+    const low = stockRows.filter((r) => !isOut(r) && isLow(r)).length;
+    const out = stockRows.filter(isOut).length;
+    const total = Math.max(stockRows.length, 1);
+
+    const segments = [
+        { label: 'Healthy Margin', count: healthy, color: '#ea580c' },
+        { label: `Low Margin (<${LOW_MARGIN_PCT}%)`, count: low, color: '#f59e0b' },
+        { label: 'Out of Stock', count: out, color: '#27272a' },
+    ];
+
+    const radius = 54;
+    const circumference = 2 * Math.PI * radius;
+    let offset = 0;
+
+    const arcs = segments.map((seg) => {
+        const pct = seg.count / total;
+        const dash = pct * circumference;
+        const arc = `
+            <circle cx="72" cy="72" r="${radius}"
+                    fill="none"
+                    stroke="${seg.color}"
+                    stroke-width="18"
+                    stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}"
+                    stroke-dashoffset="${(-offset).toFixed(2)}"
+                    transform="rotate(-90 72 72)"/>`;
+        offset += dash;
+        return arc;
+    }).join('');
+
+    return `
+        <section class="dash-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Inventory Health</h2>
+                    <p>Stock distribution across ${plural(stockRows.length, 'SKU')}</p>
+                </div>
+            </div>
+
+            <div class="dash-donut-wrap">
+                <svg width="144" height="144" viewBox="0 0 144 144" role="img" aria-label="Inventory health breakdown">
+                    <circle cx="72" cy="72" r="${radius}" fill="none" stroke="#f4f4f5" stroke-width="18"/>
+                    ${arcs}
+                    <text x="72" y="68" text-anchor="middle" font-size="14" font-weight="700" fill="#18181b">
+                        ${esc(fmtMoneyCompact.format(totalStockValue))}
+                    </text>
+                    <text x="72" y="84" text-anchor="middle" font-size="10.5" fill="#71717a">
+                        Stock Value
+                    </text>
+                </svg>
+
+                <div class="dash-donut-legend">
+                    ${segments.map((seg) => {
+                        const pct = stockRows.length ? Math.round((seg.count / stockRows.length) * 100) : 0;
+                        return `
+                            <div class="dash-donut-row">
+                                <span class="dash-donut-label">
+                                    <span class="dash-donut-dot" style="background:${seg.color}"></span>
+                                    ${esc(seg.label)}
+                                </span>
+                                <span class="dash-donut-val">${seg.count} (${pct}%)</span>
+                            </div>`;
+                    }).join('')}
+                </div>
+            </div>
+        </section>`;
+}
+
+// ==========================================
+// 9. Bottom Row Panels (Popular, Orders, Alerts)
+// ==========================================
+function renderPopularProducts(rows) {
+    rows = rows ?? [];
+    const content = rows.length
+        ? `<div class="dash-popular-list">
+            ${rows.slice(0, 5).map((product, index) => `
+                <article class="dash-popular-item">
+                    <span class="dash-popular-rank">${index + 1}</span>
+                    <div class="dash-popular-info">
+                        <strong>${esc(product.name)}</strong>
+                        <span>${esc(product.sku)}</span>
+                    </div>
+                    <div class="dash-popular-metrics">
+                        <strong>${esc(fmtMoney.format(num(product.sales_total)))}</strong>
+                        <span>${fmtQty.format(num(product.quantity_sold))} sold</span>
+                    </div>
+                </article>
+            `).join('')}
+           </div>`
+        : `<div class="dash-empty-note">No product sales recorded in the last 30 days.</div>`;
+
+    return `
+        <section class="dash-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Top Selling Products</h2>
+                    <p>Best performers over the last 30 days</p>
+                </div>
+                <a href="#/products" class="link">View All &rarr;</a>
+            </div>
+            ${content}
+        </section>`;
+}
+
+function renderRecentTransactions(rows) {
+    rows = rows ?? [];
+    const content = rows.length
+        ? `<div class="dash-transactions-list">
+            ${rows.slice(0, 5).map((tx) => {
+                const date = parseLocalDateTime(tx.created_at);
+                const statusKey = String(tx.status ?? '').toLowerCase();
+                return `
+                    <article class="dash-transaction">
+                        <div class="dash-transaction__info">
+                            <strong>${esc(tx.doc_no)}</strong>
+                            <span>${date ? esc(fmtDate.format(date)) : '&mdash;'}</span>
+                        </div>
+                        <div class="dash-transaction__right">
+                            <strong>${esc(fmtMoney.format(num(tx.total)))}</strong>
+                            <span class="dash-badge" data-status="${esc(statusKey)}">
+                                ${esc(labelize(tx.status))}
+                            </span>
+                        </div>
+                    </article>`;
+            }).join('')}
+           </div>`
+        : `<div class="dash-empty-note">No completed transactions yet.</div>`;
+
+    return `
+        <section class="dash-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Recent Orders</h2>
+                    <p>Latest sales documents</p>
+                </div>
+                <a href="#/sales" class="link">View All &rarr;</a>
+            </div>
+            ${content}
+        </section>`;
+}
+
+function renderLowStockAlerts(rows) {
+    rows = rows ?? [];
+    const content = rows.length
+        ? `<div class="dash-alert-list">
+            ${rows.slice(0, 5).map((product) => `
+                <article class="dash-alert-item">
+                    <span class="dash-alert-icon" aria-hidden="true">!</span>
+                    <div class="dash-alert-info">
+                        <strong>${esc(product.name)}</strong>
+                        <span>${esc(product.sku)}</span>
+                    </div>
+                    <div class="dash-alert-quantity">
+                        <strong>${fmtQty.format(num(product.qty_available))} left</strong>
+                        <span>Reorder at ${fmtQty.format(num(product.reorder_level))}</span>
+                    </div>
+                </article>
+            `).join('')}
+           </div>`
+        : `<div class="dash-empty-note">No low-stock alerts. Inventory is well stocked.</div>`;
+
+    return `
+        <section class="dash-panel">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Low-Stock Alerts</h2>
+                    <p>Items at or below reorder threshold</p>
+                </div>
+                <span class="dash-alert-count">${rows.length}</span>
+            </div>
+            ${content}
+        </section>`;
+}
+
+// ==========================================
+// 10. Render Complete Overview + Chart Interactions
+// ==========================================
+function renderOverview(slot, data, stockRows) {
+    const transactions = data.transactions ?? [];
+    if (transactions.length && transactions[0].currency) {
+        setCurrency(transactions[0].currency);
+    }
+
+    const series = buildSalesSeries(data.sales?.overview ?? []);
+    const stockValue = num(data.inventory?.total_stock_value?.total_stock_value);
+
+    slot.innerHTML = `
+        ${renderOverviewKpis(data, stockRows)}
+
+        <div class="dash-overview-grid--top">
+            ${renderSalesPanel(data.sales?.overview ?? [])}
+            ${renderStockHealthDonut(stockRows, stockValue)}
+        </div>
+
+        <div class="dash-overview-grid--bottom">
+            ${renderPopularProducts(data.popular_products ?? [])}
+            ${renderRecentTransactions(transactions)}
+            ${renderLowStockAlerts(data.inventory?.low_stock_alerts ?? [])}
+        </div>`;
+
+    // Wire Revenue / Orders chart toggle & point hover tooltip
+    const chartContainer = slot.querySelector('[data-chart-container]');
+    slot.querySelectorAll('[data-chart-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const mode = btn.dataset.chartMode;
+            slot.querySelectorAll('[data-chart-mode]').forEach((b) =>
+                b.setAttribute('aria-pressed', String(b === btn))
+            );
+            chartContainer.innerHTML = renderSalesChartHtml(series, mode);
+        });
+    });
+
+    chartContainer.addEventListener('mouseover', (e) => {
+        const pt = e.target.closest('[data-tip]');
+        if (!pt) return;
+        const tipBox = chartContainer.querySelector('[data-chart-tip]');
+        if (tipBox) tipBox.textContent = pt.dataset.tip;
+    });
+}
+
+// ==========================================
+// 11. Interactive Inventory Details Table
+// ==========================================
+function mount(slot, rows, raw) {
+    if (!rows.length) {
+        slot.innerHTML = `
+            <section class="dash-inventory-panel">
+                <div class="dash-panel-head">
+                    <div>
+                        <h2>Inventory Details</h2>
+                        <p>Receive stock on the Stock page to populate your live valuation ledger.</p>
+                    </div>
+                </div>
+            </section>`;
+        return;
+    }
+
+    const showCost = raw.some((r) => r.avg_cost != null);
+    const cols = COLUMNS.filter((column) => showCost || !column.needsCost);
+
+    const state = {
+        search: '',
+        filter: 'all',
+        sort: { key: showCost ? 'value' : 'qty', dir: 'desc' },
+    };
+
+    const counts = {
+        all: rows.length,
+        low: rows.filter(isLow).length,
+        out: rows.filter(isOut).length,
+    };
+
+    const filters = [
+        ['all', 'All'],
+        ...(showCost ? [['low', `Under ${LOW_MARGIN_PCT}% margin`]] : []),
+        ['out', 'Out of stock'],
+    ];
+
+    slot.innerHTML = `
+        <section class="dash-inventory-panel" aria-label="Inventory by product">
+            <div class="dash-panel-head">
+                <div>
+                    <h2>Inventory Details</h2>
+                    <p>Click any product row or SKU to inspect its audit movement ledger.</p>
+                </div>
+            </div>
+
+            <div class="dash-toolbar">
+                <div class="dash-search">
+                    <label class="dash-sr" for="dash-search">Search by SKU or product name</label>
+                    <input id="dash-search" type="search" data-search placeholder="Search SKU or product..." autocomplete="off">
+                </div>
+
+                <div class="dash-seg" role="group" aria-label="Filter products">
+                    ${filters.map(([key, label]) => `
+                        <button type="button" data-filter="${key}" aria-pressed="${key === 'all'}">
+                            ${esc(label)} <span class="dash-count">(${counts[key]})</span>
+                        </button>
+                    `).join('')}
+                </div>
+            </div>
+
+            <p class="dash-status" role="status" aria-live="polite" data-status></p>
+
+            <div class="dash-table-wrap">
+                <table class="dash-table">
+                    <thead>
+                        <tr>
+                            ${cols.map((column) => `
+                                <th scope="col" data-key="${column.key}" ${column.type !== 'text' ? 'class="num"' : ''}>
+                                    <button type="button" class="dash-sort" data-sort="${column.key}">
+                                        ${esc(column.label)}
+                                    </button>
+                                </th>
+                            `).join('')}
+                        </tr>
+                    </thead>
+                    <tbody data-body></tbody>
+                    <tfoot data-foot></tfoot>
+                </table>
+            </div>
+        </section>`;
+
+    const body = slot.querySelector('[data-body]');
+    const foot = slot.querySelector('[data-foot]');
+    const status = slot.querySelector('[data-status]');
+    const search = slot.querySelector('[data-search]');
+
+    function update() {
+        const tokens = state.search.split(/\s+/).filter(Boolean);
+        const shown = rows
+            .filter((row) => {
+                if (state.filter === 'low' && !isLow(row)) return false;
+                if (state.filter === 'out' && !isOut(row)) return false;
+                const haystack = `${row.sku} ${row.name}`.toLowerCase();
+                return tokens.every((token) => haystack.includes(token));
+            })
+            .sort((a, b) => compare(a, b, state.sort));
+
+        body.innerHTML = shown.length
+            ? shown.map((row) => `
+                <tr data-id="${row.id}" data-sku="${esc(row.sku)}" data-name="${esc(row.name)}">
+                    ${cols.map((column) => cell(column, row)).join('')}
+                </tr>`).join('')
+            : `<tr><td colspan="${cols.length}">No products match. <button type="button" class="link" data-reset>Reset filters</button></td></tr>`;
+
+        foot.innerHTML = shown.length
+            ? `<tr>${cols.map((column) => footerCell(column, shown)).join('')}</tr>`
+            : '';
+
+        status.textContent = `Showing ${shown.length} of ${plural(rows.length, 'product')}`;
+
+        slot.querySelectorAll('th[data-key]').forEach((th) => {
+            th.setAttribute(
+                'aria-sort',
+                th.dataset.key === state.sort.key
+                    ? (state.sort.dir === 'asc' ? 'ascending' : 'descending')
+                    : 'none'
+            );
+        });
+
+        slot.querySelectorAll('[data-filter]').forEach((button) => {
+            button.setAttribute('aria-pressed', String(button.dataset.filter === state.filter));
+        });
+    }
+
+    const applySearch = debounce((val) => {
+        state.search = val.trim().toLowerCase();
+        update();
+    }, SEARCH_DEBOUNCE_MS);
+
+    search.addEventListener('input', () => applySearch(search.value));
+
+    // Sync global topbar search with dashboard table search
+    const globalSearch = document.getElementById('global-quick-search');
+    if (globalSearch) {
+        globalSearch.oninput = () => {
+            search.value = globalSearch.value;
+            applySearch(globalSearch.value);
+        };
+    }
+
+    slot.addEventListener('click', (e) => {
+        const sortButton = e.target.closest('[data-sort]');
+        if (sortButton) {
+            const key = sortButton.dataset.sort;
+            const column = COLUMNS.find((item) => item.key === key);
+            state.sort = state.sort.key === key
+                ? { key, dir: state.sort.dir === 'asc' ? 'desc' : 'asc' }
+                : { key, dir: column.type === 'text' ? 'asc' : 'desc' };
+            return update();
+        }
+
+        const filterButton = e.target.closest('[data-filter]');
+        if (filterButton) {
+            state.filter = filterButton.dataset.filter;
+            return update();
+        }
+
+        if (e.target.closest('[data-reset]')) {
+            search.value = '';
+            if (globalSearch) globalSearch.value = '';
+            state.search = '';
+            state.filter = 'all';
+            return update();
+        }
+
+        const row = e.target.closest('tr[data-id]');
+        if (row) {
+            ledger.open(Number(row.dataset.id), row.dataset.sku, row.dataset.name);
+        }
+    });
+
+    update();
+}
+
+// ==========================================
+// 12. Dashboard Page Entry Point
+// ==========================================
+async function dashboardPage(view) {
+    ledger.close();
+
+    const root = document.createElement('section');
+    root.className = 'dash';
+    root.setAttribute('aria-labelledby', 'dash-title');
+
+    root.innerHTML = `
+        <header class="dash-head">
+            <div>
+                <h1 id="dash-title">Sales & Inventory Dashboard</h1>
+                <p class="dash-sub">Track your Kenyan Shilling revenue, stock valuation, and order activity in real time.</p>
+            </div>
+            <div class="dash-head-actions">
+                <a href="#/sales" class="primary button">+ New Sale Order</a>
+            </div>
+        </header>
+
+        <div class="dash-main-overview" data-overview-slot>
+            <div class="dash-skeleton" aria-busy="true" role="status">
+                <span class="dash-sr">Loading business overview…</span>
+                <i></i><i></i><i></i><i></i>
+            </div>
+        </div>
+
+        <div data-inventory-slot>
+            <div class="dash-skeleton" aria-busy="true" role="status">
+                <span class="dash-sr">Loading inventory…</span>
+                <i></i><i></i><i></i>
+            </div>
+        </div>`;
+
+    view.replaceChildren(root);
+
+    const overviewSlot = root.querySelector('[data-overview-slot]');
+    const inventorySlot = root.querySelector('[data-inventory-slot]');
+
+    async function load() {
+        if (!root.isConnected) return;
+
+        const [overviewResult, inventoryResult] = await Promise.allSettled([
+            window.api.get('/dashboard/overview'),
+            window.api.get('/stock'),
+        ]);
+
+        if (!root.isConnected) return;
+
+        const rawStock = inventoryResult.status === 'fulfilled'
+            ? (inventoryResult.value?.data ?? [])
+            : [];
+        const enrichedStock = rawStock.map(enrich);
+
+        if (overviewResult.status === 'fulfilled') {
+            renderOverview(overviewSlot, overviewResult.value?.data ?? {}, enrichedStock);
+        } else {
+            const message = overviewResult.reason?.message ?? 'Unknown error';
+            overviewSlot.innerHTML = `
+                <div class="card" role="alert">
+                    <p class="error">Could not load business overview: ${esc(message)}</p>
+                    <button type="button" data-retry>Try again</button>
+                </div>`;
+            overviewSlot.querySelector('[data-retry]').addEventListener('click', load);
+        }
+
+        if (inventoryResult.status === 'fulfilled') {
+            mount(inventorySlot, enrichedStock, rawStock);
+        } else {
+            const message = inventoryResult.reason?.message ?? 'Unknown error';
+            inventorySlot.innerHTML = `
+                <div class="card" role="alert">
+                    <p class="error">Could not load inventory: ${esc(message)}</p>
+                    <button type="button" data-retry>Try again</button>
+                </div>`;
+            inventorySlot.querySelector('[data-retry]').addEventListener('click', load);
+        }
+    }
+
+    return load();
+}
+
+// ==========================================
+// 13. Global Bindings
+// ==========================================
+window.addEventListener('hashchange', () => ledger.close());
+window.addEventListener('popstate', () => ledger.close());
+
+window.openLedger = (productId, sku, name) => {
+    ledger.open(Number(productId), String(sku ?? ''), String(name ?? ''));
+};
+
+window.registerDashboardPage = () =>
+    window.router.registerRoute('/dashboard', dashboardPage);
