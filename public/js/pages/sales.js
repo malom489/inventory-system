@@ -1,6 +1,10 @@
 // public/js/pages/sales.js
 
 let currentSalesProducts = [];
+let currentSalesStockMap = new Map();
+let todayRealizedProfit = 0;
+let todayRealizedRevenue = 0;
+let todayRealizedOrders = 0;
 let salesSearchQuery = '';
 let salesStatusFilter = 'ALL';
 
@@ -31,8 +35,43 @@ async function salesPage(view) {
         </section>`;
 
     try {
-        const { data: products } = await window.api.get('/products');
-        currentSalesProducts = products || [];
+        const [productsRes, stockRes, overviewRes] = await Promise.all([
+            window.api.get('/products'),
+            window.api.get('/stock'),
+            window.api.get('/dashboard/overview').catch(() => ({ data: {} })),
+        ]);
+
+        currentSalesProducts = productsRes?.data || [];
+
+        const todayStats = overviewRes?.data?.today_sales || overviewRes?.data?.sales?.today || {};
+        todayRealizedProfit = Number(todayStats.total_profit) || 0;
+        todayRealizedRevenue = Number(todayStats.total_sales) || 0;
+        todayRealizedOrders = Number(todayStats.orders_count) || 0;
+
+        // Build stock lookup keyed by warehouse_id:product_id and product_id
+        const defaultWarehouseId = Number(window.authState?.warehouseId) || 11;
+        currentSalesStockMap = new Map();
+        (stockRes?.data || []).forEach((sl) => {
+            const productId = Number(sl.product_id);
+            const warehouseId = Number(sl.warehouse_id) || defaultWarehouseId;
+            const onHand = Number(sl.qty_on_hand) || 0;
+            const reserved = Number(sl.qty_reserved) || 0;
+            const cumulativeCost = Number(sl.avg_cost) || 0;
+            const unitBuyingCost = onHand > 0 ? cumulativeCost / onHand : 0;
+
+            const entry = {
+                warehouseId,
+                onHand,
+                available: Math.max(0, onHand - reserved),
+                cumulativeCost,
+                unitBuyingCost,
+            };
+
+            currentSalesStockMap.set(`${warehouseId}:${productId}`, entry);
+            if (!currentSalesStockMap.has(String(productId))) {
+                currentSalesStockMap.set(String(productId), entry);
+            }
+        });
 
         renderSalesContent(view);
     } catch (err) {
@@ -43,24 +82,40 @@ async function salesPage(view) {
     }
 }
 
+function getStockForSelection(warehouseId, productId) {
+    return (
+        currentSalesStockMap.get(`${warehouseId}:${productId}`) ||
+        currentSalesStockMap.get(String(productId)) || {
+            onHand: 0,
+            available: 0,
+            cumulativeCost: 0,
+            unitBuyingCost: 0,
+        }
+    );
+}
+
 function renderSalesContent(view) {
     const esc = (v) => window.ui.escapeHtml(String(v ?? ''));
 
     // 1. Load saved orders from sessionStorage
     const savedOrders = JSON.parse(sessionStorage.getItem('recent_orders') || '[]');
 
-    // Check user role
+    // Check user role & assigned warehouse
     const role = window.authState?.role || 'viewer';
     const canSell = role === 'manager' || role === 'admin';
+    const assignedWarehouseId = Number(window.authState?.warehouseId) || 11;
+    const assignedWarehouseName = window.authState?.warehouseName || '';
 
     // 2. Compute live session metrics
     let totalOrderValue = 0;
+    let totalSessionProfit = 0;
     let draftCount = 0;
     let confirmedCount = 0;
     let fulfilledCount = 0;
 
     savedOrders.forEach((o) => {
         totalOrderValue += Number(o.total) || 0;
+        totalSessionProfit += Number(o.profit) || 0;
         const st = String(o.status || 'draft').toLowerCase();
         if (st === 'fulfilled') fulfilledCount += 1;
         else if (st === 'confirmed') confirmedCount += 1;
@@ -85,15 +140,20 @@ function renderSalesContent(view) {
             return true;
         });
 
-    // 4. Build product select options & order rows
+    // 4. Build product options anchored strictly to Stock Unit Buying Cost & Available Qty
     const productOptions = currentSalesProducts.map((p) => {
-        const price = Number(p.sale_price) || 0;
+        const productId = Number(p.id);
+        const stockInfo = getStockForSelection(assignedWarehouseId, productId);
+        const unitBuyingCost = stockInfo.unitBuyingCost;
+        const available = stockInfo.available;
+
         return `
-            <option value="${esc(String(p.id))}"
+            <option value="${esc(String(productId))}"
                     data-sku="${esc(p.sku)}"
                     data-name="${esc(p.name)}"
-                    data-price="${price}">
-                ${esc(p.sku)} — ${esc(p.name)} (${esc(fmtSalesMoney.format(price))})
+                    data-buy-cost="${unitBuyingCost.toFixed(2)}"
+                    data-available="${available.toFixed(4)}">
+                ${esc(p.sku)} — ${esc(p.name)} (Min / Cost: ${esc(fmtSalesMoney.format(unitBuyingCost))} | Avail: ${available.toFixed(0)})
             </option>`;
     }).join('');
 
@@ -101,6 +161,7 @@ function renderSalesContent(view) {
         const statusKey = String(o.status || 'draft').toLowerCase();
         const safePublicId = esc(o.public_id);
         const idx = o._originalIndex;
+        const orderProfit = Number(o.profit) || 0;
 
         let actionBtn = '';
         if (canSell) {
@@ -131,6 +192,9 @@ function renderSalesContent(view) {
             <tr>
                 <td><span class="dash-sku">${esc(o.doc_no)}</span></td>
                 <td class="num"><strong>${esc(fmtSalesMoney.format(Number(o.total) || 0))}</strong></td>
+                <td class="num" style="color: var(--good, #15803d); font-weight: 600;">
+                    +${esc(fmtSalesMoney.format(orderProfit))}
+                </td>
                 <td>
                     <span class="dash-badge" data-status="${esc(statusKey)}">
                         ${esc(statusLabel)}
@@ -146,9 +210,12 @@ function renderSalesContent(view) {
                 <div class="dash-panel-head">
                     <div>
                         <h2 id="create-order-heading">Create New Order</h2>
-                        <p>Generate a draft sales order in Kenyan Shillings (includes 16% VAT).</p>
+                        <p>Negotiate and enter the selling price at or above the stock unit cost (16% VAT excluded).</p>
                     </div>
-                    <span class="topbar-pill" id="sales-live-estimate">Est. Total (incl. 16% VAT): KSh 0.00</span>
+                    <div class="sales-live-badges">
+                        <span class="topbar-pill" id="sales-buy-cost-badge">Min Price (Stock Cost): KSh 0.00</span>
+                        <span class="topbar-pill" id="sales-live-estimate">Order Total (Excl. VAT): KSh 0.00</span>
+                    </div>
                 </div>
 
                 <form id="sales-form" class="sales-form-grid">
@@ -157,8 +224,9 @@ function renderSalesContent(view) {
                         <input type="number" name="customer_id" value="1" required min="1">
                     </label>
                     <label>
-                        <span>Warehouse ID</span>
-                        <input type="number" name="warehouse_id" value="11" required min="1">
+                        <span>Branch / Warehouse${assignedWarehouseName ? ` (${esc(assignedWarehouseName)})` : ''}</span>
+                        <input type="hidden" name="warehouse_id" id="sales-warehouse" value="${esc(String(assignedWarehouseId))}">
+                        <input type="text" value="${esc(assignedWarehouseName || `Warehouse #${assignedWarehouseId}`)}" readonly>
                     </label>
                     <label>
                         <span>Product</span>
@@ -171,16 +239,20 @@ function renderSalesContent(view) {
                         <span>Quantity</span>
                         <input type="text" name="qty" id="sales-qty" value="1.0000" required pattern="\\d+(\\.\\d{1,4})?">
                     </label>
+                    <label>
+                        <span>Negotiated Selling Price (KES)</span>
+                        <input type="number" name="unit_price" id="sales-unit-price" step="0.01" min="0" placeholder="Enter price" required>
+                    </label>
 
                     <input type="hidden" name="sku">
                     <input type="hidden" name="name">
-                    <input type="hidden" name="unit_price">
 
                     <div class="prod-form-submit">
-                        <button type="submit" class="primary">+ Create Draft Order</button>
+                        <button type="submit" id="sales-submit-btn" class="primary">+ Create Draft Order</button>
                     </div>
                 </form>
-                <p id="sales-error" class="error" role="alert" style="margin-top: 10px;"></p>
+                <p id="sales-margin-hint" style="margin-top: 8px; font-size: 12.5px; color: var(--text-muted);"></p>
+                <p id="sales-error" class="error" role="alert" style="margin-top: 6px;"></p>
             </section>`
         : `
             <section class="dash-panel">
@@ -244,7 +316,8 @@ function renderSalesContent(view) {
                         <thead>
                             <tr>
                                 <th>Order No</th>
-                                <th class="num">Total (KES)</th>
+                                <th class="num">Total (KES, Excl. VAT)</th>
+                                <th class="num">Net Profit (KES)</th>
                                 <th>Status</th>
                                 <th class="num">Workflow Action</th>
                             </tr>
@@ -252,7 +325,7 @@ function renderSalesContent(view) {
                         <tbody>
                             ${filteredOrders.length === 0
                                 ? `<tr>
-                                    <td colspan="4" style="text-align: center; padding: 28px; color: var(--text-muted);">
+                                    <td colspan="5" style="text-align: center; padding: 28px; color: var(--text-muted);">
                                         No orders match your filter criteria.
                                         <button type="button" class="link" id="sales-reset-filters">Reset filters</button>
                                     </td>
@@ -268,28 +341,41 @@ function renderSalesContent(view) {
             <header class="dash-head">
                 <div>
                     <h1 id="sales-page-title">Sales Orders</h1>
-                    <p class="dash-sub">Create draft orders, confirm reservations, and fulfill stock dispatches in Kenyan Shillings (KES).</p>
+                    <p class="dash-sub">Create negotiated sales orders above unit stock cost, confirm reservations, and fulfill dispatches in KES (Excl. VAT).</p>
                 </div>
             </header>
 
-            <!-- 3-Card KPI Row -->
-            <section class="prod-kpis" aria-label="Sales summary">
+            <!-- 4-Card KPI Row -->
+            <section class="dash-overview-kpis" aria-label="Sales and daily profit summary">
                 <article class="dash-overview-kpi dash-overview-kpi--hero">
                     <div class="dash-overview-kpi__top">
-                        <span>Session Order Volume</span>
+                        <span>Today's Realized Profit</span>
                         <span class="dash-overview-kpi__icon" aria-hidden="true">↗</span>
+                    </div>
+                    <div class="dash-overview-kpi__mid">
+                        <strong class="dash-overview-kpi__value">${esc(fmtSalesMoney.format(todayRealizedProfit))}</strong>
+                    </div>
+                    <span class="dash-overview-kpi__note">
+                        From ${fmtSalesInt.format(todayRealizedOrders)} fulfilled ${todayRealizedOrders === 1 ? 'order' : 'orders'} (${esc(fmtSalesCompactMoney.format(todayRealizedRevenue))} rev)
+                    </span>
+                </article>
+
+                <article class="dash-overview-kpi" data-color="green">
+                    <div class="dash-overview-kpi__top">
+                        <span>Session Order Volume</span>
+                        <span class="dash-overview-kpi__icon" aria-hidden="true">KES</span>
                     </div>
                     <div class="dash-overview-kpi__mid">
                         <strong class="dash-overview-kpi__value">${esc(fmtSalesCompactMoney.format(totalOrderValue))}</strong>
                     </div>
                     <span class="dash-overview-kpi__note">
-                        Across ${savedOrders.length} ${savedOrders.length === 1 ? 'order' : 'orders'} this session
+                        Est. session profit: <strong>${esc(fmtSalesMoney.format(totalSessionProfit))}</strong>
                     </span>
                 </article>
 
                 <article class="dash-overview-kpi" data-color="blue">
                     <div class="dash-overview-kpi__top">
-                        <span>Fulfilled Orders</span>
+                        <span>Fulfilled Orders (Session)</span>
                         <span class="dash-overview-kpi__icon" aria-hidden="true">✓</span>
                     </div>
                     <div class="dash-overview-kpi__mid">
@@ -319,48 +405,119 @@ function renderSalesContent(view) {
         </section>
     `;
 
-    // 5. Bind form listeners for managers/admins
+    // 5. Bind form listeners & stock-cost floor validation
     if (canSell) {
+        const warehouseInput = document.getElementById('sales-warehouse');
         const productSelect = document.getElementById('sales-product');
         const qtyInput = document.getElementById('sales-qty');
+        const priceInput = document.getElementById('sales-unit-price');
+        const buyCostBadge = document.getElementById('sales-buy-cost-badge');
         const estimateBadge = document.getElementById('sales-live-estimate');
+        const marginHint = document.getElementById('sales-margin-hint');
+        const submitBtn = document.getElementById('sales-submit-btn');
 
-        const updateEstimate = () => {
+        const getCurrentBuyCost = () => {
             const option = productSelect?.selectedOptions[0];
-            const unitPrice = option?.value ? Number(option.dataset.price) || 0 : 0;
-            const qty = Number(qtyInput?.value) || 0;
-            const grossTotal = unitPrice * qty * 1.16;
-            if (estimateBadge) {
-                estimateBadge.textContent = `Est. Total (incl. 16% VAT): ${fmtSalesMoney.format(grossTotal)}`;
-            }
+            if (!option || !option.value) return 0;
+            const whId = Number(warehouseInput?.value) || assignedWarehouseId;
+            const prodId = Number(option.value);
+            return getStockForSelection(whId, prodId).unitBuyingCost;
         };
 
-        productSelect.addEventListener('change', (e) => {
-            const option = e.target.selectedOptions[0];
+        const validateAndEstimate = () => {
+            const option = productSelect?.selectedOptions[0];
+            const hasProduct = Boolean(option && option.value);
+            const buyCost = getCurrentBuyCost();
+            const rawPrice = priceInput?.value ?? '';
+            const hasPriceInput = rawPrice !== '';
+            const sellingPrice = Number(rawPrice) || 0;
+            const qty = Number(qtyInput?.value) || 0;
+            const netTotal = sellingPrice * qty; // 16% VAT excluded
+
+            if (buyCostBadge) {
+                buyCostBadge.textContent = `Min Price (Stock Cost): ${fmtSalesMoney.format(buyCost)}`;
+            }
+            if (estimateBadge) {
+                estimateBadge.textContent = `Order Total (Excl. VAT): ${fmtSalesMoney.format(netTotal)}`;
+            }
+
+            if (!hasProduct) {
+                marginHint.textContent = '';
+                submitBtn.disabled = false;
+                return true;
+            }
+
+            if (!hasPriceInput) {
+                marginHint.style.color = 'var(--text-muted)';
+                marginHint.textContent = `Enter negotiated selling price (minimum ${fmtSalesMoney.format(buyCost)} based on stock cost).`;
+                submitBtn.disabled = true;
+                return false;
+            }
+
+            if (sellingPrice < buyCost) {
+                marginHint.style.color = 'var(--bad, #dc2626)';
+                marginHint.textContent = `Loss alert: Negotiated price (${fmtSalesMoney.format(sellingPrice)}) cannot be below the stock unit cost (${fmtSalesMoney.format(buyCost)}).`;
+                submitBtn.disabled = true;
+                return false;
+            }
+
+            const profitPerUnit = sellingPrice - buyCost;
+            const totalProfit = profitPerUnit * qty;
+            marginHint.style.color = 'var(--good, #15803d)';
+            marginHint.textContent = `Net profit (Excl. VAT): ${fmtSalesMoney.format(totalProfit)} (${fmtSalesMoney.format(profitPerUnit)} / unit above stock cost)`;
+            submitBtn.disabled = false;
+            return true;
+        };
+
+        const syncProductSelection = () => {
+            const option = productSelect?.selectedOptions[0];
             if (option && option.value) {
                 document.querySelector('input[name="sku"]').value = option.dataset.sku;
                 document.querySelector('input[name="name"]').value = option.dataset.name;
-                document.querySelector('input[name="unit_price"]').value = option.dataset.price;
+
+                const buyCost = getCurrentBuyCost();
+                priceInput.min = buyCost.toFixed(2);
+                priceInput.placeholder = `Min ${buyCost.toFixed(2)}`;
+                priceInput.value = '';
+                priceInput.focus();
             } else {
                 document.querySelector('input[name="sku"]').value = '';
                 document.querySelector('input[name="name"]').value = '';
-                document.querySelector('input[name="unit_price"]').value = '';
+                priceInput.min = '0';
+                priceInput.placeholder = 'Enter price';
+                priceInput.value = '';
             }
-            updateEstimate();
-        });
+            validateAndEstimate();
+        };
 
-        qtyInput.addEventListener('input', updateEstimate);
+        productSelect.addEventListener('change', syncProductSelection);
+        warehouseInput.addEventListener('input', () => {
+            const buyCost = getCurrentBuyCost();
+            priceInput.min = buyCost.toFixed(2);
+            priceInput.placeholder = `Min ${buyCost.toFixed(2)}`;
+            validateAndEstimate();
+        });
+        qtyInput.addEventListener('input', validateAndEstimate);
+        priceInput.addEventListener('input', validateAndEstimate);
 
         document.getElementById('sales-form').addEventListener('submit', async (e) => {
             e.preventDefault();
-            const btn = e.target.querySelector('button[type="submit"]');
             const errorSlot = document.getElementById('sales-error');
 
-            btn.disabled = true;
-            btn.textContent = 'Creating...';
+            if (!validateAndEstimate()) {
+                errorSlot.textContent = 'Please enter a selling price equal to or greater than the stock unit cost.';
+                return;
+            }
+
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Creating...';
             errorSlot.textContent = '';
 
             const formData = new FormData(e.target);
+            const sellingPrice = Number(formData.get('unit_price')).toFixed(2);
+            const qtyVal = Number(formData.get('qty')) || 0;
+            const buyCost = getCurrentBuyCost();
+
             const payload = {
                 customer_id: parseInt(formData.get('customer_id'), 10),
                 warehouse_id: parseInt(formData.get('warehouse_id'), 10),
@@ -369,18 +526,20 @@ function renderSalesContent(view) {
                     sku: formData.get('sku'),
                     name: formData.get('name'),
                     qty: formData.get('qty'),
-                    unit_price: formData.get('unit_price'),
-                    tax_rate: '16.00',
+                    unit_price: sellingPrice,
+                    tax_rate: '0.00', // 16% VAT excluded
                 }],
             };
 
             try {
                 const response = await window.api.post('/sales-orders', payload);
+                const computedProfit = response.data.profit ?? ((Number(sellingPrice) - buyCost) * qtyVal).toFixed(2);
 
                 const newOrder = {
                     public_id: response.data.public_id,
                     doc_no: response.data.doc_no,
                     total: response.data.total,
+                    profit: computedProfit,
                     status: 'draft',
                 };
 
@@ -392,8 +551,8 @@ function renderSalesContent(view) {
                 await salesPage(view);
             } catch (err) {
                 errorSlot.textContent = err.message;
-                btn.disabled = false;
-                btn.textContent = '+ Create Draft Order';
+                submitBtn.disabled = false;
+                submitBtn.textContent = '+ Create Draft Order';
             }
         });
     }

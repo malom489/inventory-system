@@ -2,6 +2,7 @@
 
 let currentStockLevels = [];
 let currentStockProducts = [];
+let currentStockWarehouses = [];
 let stockSearchQuery = '';
 let stockStatusFilter = 'ALL';
 
@@ -12,12 +13,6 @@ const fmtStockMoney = new Intl.NumberFormat('en-KE', {
     currency: 'KES',
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-});
-
-const fmtStockCompactMoney = new Intl.NumberFormat('en-KE', {
-    style: 'currency',
-    currency: 'KES',
-    maximumFractionDigits: 0,
 });
 
 const fmtStockInt = new Intl.NumberFormat('en-KE', {
@@ -34,13 +29,15 @@ async function stockPage(view) {
         </section>`;
 
     try {
-        const [productsRes, stockRes] = await Promise.all([
+        const [productsRes, stockRes, warehousesRes] = await Promise.all([
             window.api.get('/products'),
             window.api.get('/stock'),
+            window.api.get('/warehouses'),
         ]);
 
         currentStockProducts = productsRes?.data || [];
         currentStockLevels = stockRes?.data || [];
+        currentStockWarehouses = warehousesRes?.data || [];
 
         renderStockContent(view);
     } catch (err) {
@@ -54,7 +51,7 @@ async function stockPage(view) {
 function renderStockContent(view) {
     const esc = (v) => window.ui.escapeHtml(String(v ?? ''));
 
-    // 1. Compute live stock KPIs
+    // 1. Compute live stock KPIs (avg_cost stores cumulative total cost per product)
     let totalValuation = 0;
     let totalOnHand = 0;
     let totalReserved = 0;
@@ -67,9 +64,9 @@ function renderStockContent(view) {
         const onHand = Number(sl.qty_on_hand) || 0;
         const reserved = Number(sl.qty_reserved) || 0;
         const available = onHand - reserved;
-        const avgCost = Number(sl.avg_cost) || 0;
+        const rowTotalCost = Number(sl.avg_cost) || 0;
 
-        totalValuation += onHand * avgCost;
+        totalValuation += rowTotalCost;
         totalOnHand += onHand;
         totalReserved += reserved;
 
@@ -104,10 +101,27 @@ function renderStockContent(view) {
         return true;
     });
 
-    // 3. Build product select options & table rows
+    // 3. Build product & warehouse select options + table rows
     const productOptions = currentStockProducts.map((p) =>
         `<option value="${esc(String(p.id))}">${esc(p.sku)} - ${esc(p.name)}</option>`
     ).join('');
+
+    const assignedWarehouseId = window.authState?.warehouseId ?? null;
+    const assignedWarehouseName = window.authState?.warehouseName ?? '';
+
+    const warehouseOptions = currentStockWarehouses.length > 0
+        ? currentStockWarehouses.map((w) => {
+            const selected = assignedWarehouseId !== null && Number(w.id) === Number(assignedWarehouseId)
+                ? 'selected'
+                : '';
+            return `<option value="${esc(String(w.id))}" ${selected}>${esc(w.name)}</option>`;
+        }).join('')
+        : (assignedWarehouseId !== null
+            ? `<option value="${esc(String(assignedWarehouseId))}" selected>${esc(assignedWarehouseName || 'Assigned Branch')}</option>`
+            : '<option value="">— No warehouses available —</option>');
+
+    let shownTotalValue = 0;
+    let shownTotalOnHand = 0;
 
     const stockRows = filteredStock.map((sl) => {
         const productId = Number(sl.product_id);
@@ -119,7 +133,10 @@ function renderStockContent(view) {
         const onHand = Number(sl.qty_on_hand) || 0;
         const reserved = Number(sl.qty_reserved) || 0;
         const available = onHand - reserved;
-        const avgCost = Number(sl.avg_cost) || 0;
+        const rowTotalCost = Number(sl.avg_cost) || 0;
+
+        shownTotalValue += rowTotalCost;
+        shownTotalOnHand += onHand;
 
         const availClass = available <= 0
             ? 'is-zero'
@@ -132,7 +149,7 @@ function renderStockContent(view) {
                 <td class="num">${onHand.toFixed(4)}</td>
                 <td class="num" style="color: var(--text-muted);">${reserved.toFixed(4)}</td>
                 <td class="num ${availClass}"><strong>${available.toFixed(4)}</strong></td>
-                <td class="num"><strong>${esc(fmtStockMoney.format(avgCost))}</strong></td>
+                <td class="num"><strong>${esc(fmtStockMoney.format(rowTotalCost))}</strong></td>
                 <td class="num">
                     <button type="button"
                             class="prod-action-btn"
@@ -155,8 +172,9 @@ function renderStockContent(view) {
                 <div class="dash-panel-head">
                     <div>
                         <h2 id="receive-stock-heading">Receive Stock</h2>
-                        <p>Record new incoming stock shipment into warehouse inventory.</p>
+                        <p>Select a product and branch warehouse, then enter the buying price per item in KES.</p>
                     </div>
+                    <span class="topbar-pill" id="stock-receipt-preview">Batch Cost: KSh 0.00</span>
                 </div>
 
                 <form id="stock-form" class="stock-form-grid">
@@ -168,12 +186,18 @@ function renderStockContent(view) {
                         </select>
                     </label>
                     <label>
-                        <span>Warehouse ID <small class="stock-hint">(11 for local)</small></span>
-                        <input type="number" name="warehouse_id" value="11" required min="1">
+                        <span>Warehouse / Branch</span>
+                        <select name="warehouse_id" required>
+                            ${warehouseOptions}
+                        </select>
                     </label>
                     <label>
                         <span>Quantity</span>
-                        <input type="text" name="qty" value="10.0000" required pattern="\\d+(\\.\\d{1,4})?">
+                        <input type="text" name="qty" id="stock-qty-input" value="10.0000" required pattern="\\d+(\\.\\d{1,4})?">
+                    </label>
+                    <label>
+                        <span>Buying Price / Item (KES)</span>
+                        <input type="number" name="unit_cost" id="stock-cost-input" step="0.01" min="0" placeholder="0.00" required>
                     </label>
                     <div class="prod-form-submit">
                         <button type="submit" class="primary">+ Receive Stock</button>
@@ -247,7 +271,7 @@ function renderStockContent(view) {
                                 <th class="num">On Hand</th>
                                 <th class="num">Reserved</th>
                                 <th class="num">Available</th>
-                                <th class="num">Avg Cost (KES)</th>
+                                <th class="num">Total Cost (KES)</th>
                                 <th class="num">Action</th>
                             </tr>
                         </thead>
@@ -261,6 +285,17 @@ function renderStockContent(view) {
                                    </tr>`
                                 : stockRows}
                         </tbody>
+                        ${filteredStock.length > 0 ? `
+                        <tfoot>
+                            <tr>
+                                <td colspan="2">Total for ${filteredStock.length} ${filteredStock.length === 1 ? 'item' : 'items'} shown</td>
+                                <td class="num">${shownTotalOnHand.toFixed(4)}</td>
+                                <td></td>
+                                <td></td>
+                                <td class="num">${esc(fmtStockMoney.format(shownTotalValue))}</td>
+                                <td></td>
+                            </tr>
+                        </tfoot>` : ''}
                     </table>
                 </div>
             </section>`;
@@ -270,7 +305,7 @@ function renderStockContent(view) {
             <header class="dash-head">
                 <div>
                     <h1 id="stock-page-title">Receiving &amp; Inventory</h1>
-                    <p class="dash-sub">Receive incoming warehouse stock, monitor reserved quantities, and track unit costs in Kenyan Shillings (KES).</p>
+                    <p class="dash-sub">Record incoming warehouse stock with item buying prices and track total inventory cost in Kenyan Shillings (KES).</p>
                 </div>
             </header>
 
@@ -278,14 +313,14 @@ function renderStockContent(view) {
             <section class="prod-kpis" aria-label="Stock summary">
                 <article class="dash-overview-kpi dash-overview-kpi--hero">
                     <div class="dash-overview-kpi__top">
-                        <span>Total Stock Valuation</span>
+                        <span>Total Stock Cost</span>
                         <span class="dash-overview-kpi__icon" aria-hidden="true">◇</span>
                     </div>
                     <div class="dash-overview-kpi__mid">
-                        <strong class="dash-overview-kpi__value">${esc(fmtStockCompactMoney.format(totalValuation))}</strong>
+                        <strong class="dash-overview-kpi__value">${esc(fmtStockMoney.format(totalValuation))}</strong>
                     </div>
                     <span class="dash-overview-kpi__note">
-                        Weighted average cost valuation
+                        Cumulative purchase cost of stock
                     </span>
                 </article>
 
@@ -323,9 +358,25 @@ function renderStockContent(view) {
         </section>
     `;
 
-    // 4. Bind stock receiving form
+    // 4. Bind live batch cost preview & stock receiving form
     if (canReceive) {
         const stockForm = document.getElementById('stock-form');
+        const qtyInput = document.getElementById('stock-qty-input');
+        const costInput = document.getElementById('stock-cost-input');
+        const previewBadge = document.getElementById('stock-receipt-preview');
+
+        const updateBatchPreview = () => {
+            const qty = Number(qtyInput?.value) || 0;
+            const unitCost = Number(costInput?.value) || 0;
+            const batchTotal = qty * unitCost;
+            if (previewBadge) {
+                previewBadge.textContent = `Batch Cost: ${fmtStockMoney.format(batchTotal)}`;
+            }
+        };
+
+        qtyInput?.addEventListener('input', updateBatchPreview);
+        costInput?.addEventListener('input', updateBatchPreview);
+
         if (stockForm) {
             stockForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
@@ -341,6 +392,7 @@ function renderStockContent(view) {
                     product_id: parseInt(formData.get('product_id'), 10),
                     warehouse_id: parseInt(formData.get('warehouse_id'), 10),
                     qty: formData.get('qty'),
+                    unit_cost: Number(formData.get('unit_cost')).toFixed(2),
                 };
 
                 try {

@@ -7,9 +7,8 @@ if (urlTenant) {
     sessionStorage.setItem('tenant_slug', urlTenant);
 } else if (!sessionStorage.getItem('tenant_slug')) {
     // Fallback for existing sessions if no URL param
-    sessionStorage.setItem('tenant_slug', 'test'); 
+    sessionStorage.setItem('tenant_slug', 'test');
 }
-
 
 // Register routes
 window.registerDashboardPage();
@@ -17,6 +16,7 @@ window.registerProductsPage();
 window.registerCategoriesPage();
 window.registerStockPage();
 window.registerSalesPage();
+window.registerTeamPage();
 
 // Wire up forms and toggles
 document.getElementById('login-form').addEventListener('submit', window.auth.loginHandler);
